@@ -34,16 +34,19 @@ if (!$invoice_id) {
 try {
     // Comprehensive query to get all invoice details and related names
     $sql = "
-        SELECT 
+        SELECT
             ci.*,
+            co.final_amount AS order_final_amount,
+            COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp WHERE cp.invoice_id = ci.id), 0) AS payments_paid,
             c.name AS customer_name,
             c.email AS customer_email,
             c.phone AS customer_phone,
             c.address AS customer_address,
             u.username AS created_by_user
-        FROM 
+        FROM
             customer_invoices ci
-        LEFT JOIN 
+        LEFT JOIN customer_orders co ON ci.order_id = co.id
+        LEFT JOIN
             customers c ON ci.customer_id = c.id
         LEFT JOIN 
             users u ON ci.created_by = u.id
@@ -62,6 +65,16 @@ try {
     } else {
         // Update the page title dynamically
         $page_title = 'فاتورة #' . htmlspecialchars($invoice['invoice_number']);
+        // Derived paid state: total = order final_amount when linked,
+        // paid = SUM(payments), remaining may be negative (customer credit).
+        $invoice['display_total'] = isset($invoice['order_final_amount']) && $invoice['order_final_amount'] !== null
+            ? (float)$invoice['order_final_amount'] : (float)$invoice['total_amount'];
+        $invoice['display_paid'] = (float)($invoice['payments_paid'] ?? 0);
+        $invoice['display_remaining'] = round($invoice['display_total'] - $invoice['display_paid'], 2);
+        $invoice['display_status'] = ($invoice['status'] ?? '') === 'cancelled' ? 'cancelled'
+            : ($invoice['display_remaining'] < -0.01 ? 'credit'
+            : (abs($invoice['display_remaining']) <= 0.01 ? 'paid'
+            : ($invoice['display_paid'] > 0.01 ? 'partially_paid' : 'pending')));
     }
 
 } catch (Exception $e) {
@@ -72,6 +85,7 @@ try {
 function getStatusClass($status) {
     switch (strtolower($status)) {
         case 'paid': return 'status-paid';
+        case 'credit': return 'status-partial';
         case 'partially_paid': return 'status-partial';
         case 'overdue': return 'status-overdue';
         case 'cancelled': return 'status-cancelled';
@@ -141,8 +155,8 @@ include '../../includes/header.php';
                         <p>تاريخ الإنشاء: <?php echo date('Y-m-d', strtotime($invoice['created_at'])); ?></p>
                     </div>
                     <div class="invoice-status">
-                        <span class="status-badge <?php echo getStatusClass($invoice['status']); ?>">
-                            <?php echo htmlspecialchars(str_replace('_', ' ', $invoice['status'])); ?>
+                        <span class="status-badge <?php echo getStatusClass($invoice['display_status'] ?? $invoice['status']); ?>">
+                            <?php echo htmlspecialchars(['paid'=>'مدفوعة','partially_paid'=>'مدفوعة جزئياً','credit'=>'رصيد مستحق للعميل','cancelled'=>'ملغاة','pending'=>'غير مدفوعة'][$invoice['display_status'] ?? 'pending'] ?? $invoice['status']); ?>
                         </span>
                     </div>
                 </div>
@@ -209,15 +223,15 @@ include '../../includes/header.php';
                         </tr>
                         <tr class="grand-total">
                             <td>المبلغ الإجمالي:</td>
-                            <td><?php echo number_format($invoice['total_amount'], 0, '', ''); ?> ر.س</td>
+                            <td><?php echo number_format($invoice['display_total'] ?? $invoice['total_amount'], 0, '', ''); ?> ر.س</td>
                         </tr>
                         <tr>
                             <td>المبلغ المدفوع:</td>
-                            <td><?php echo number_format($invoice['paid_amount'], 0, '', ''); ?> ر.س</td>
+                            <td><?php echo number_format($invoice['display_paid'] ?? $invoice['paid_amount'], 0, '', ''); ?> ر.س</td>
                         </tr>
                         <tr>
                             <td><strong>المبلغ المستحق:</strong></td>
-                            <td><strong><?php echo number_format($invoice['total_amount'] - $invoice['paid_amount'], 0, '', ''); ?> ر.س</strong></td>
+                            <td><strong><?php echo number_format($invoice['display_remaining'] ?? ($invoice['total_amount'] - $invoice['paid_amount']), 0, '', ''); ?> ر.س<?php echo (($invoice['display_remaining'] ?? 0) < -0.01) ? ' (مستحق للعميل)' : ''; ?></strong></td>
                         </tr>
                     </table>
                 </div>

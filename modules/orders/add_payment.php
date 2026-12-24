@@ -6,6 +6,7 @@ if (!isset($_SESSION['user_id'])) {
 }
 
 require_once '../../config/database.php';
+require_once '../../includes/order_payment_state.php';
 
 $page_title = 'إضافة دفعة للطلب';
 $error_message = '';
@@ -49,7 +50,12 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
                 VALUES (?, ?, ?, ?, ?, ?, ?)
             ");
             $stmt->execute([$order_id, $payment_number, $amount, $payment_method, $payment_date, $notes, $_SESSION['user_id']]);
-            
+
+            // Keep order/invoice paid state in sync (legacy order_payments
+            // rows are included in the shared paid sum). Overpayment is
+            // allowed: remaining goes negative as customer credit.
+            yaman_recompute_order_payment_state($db, $order_id);
+
             $db->commit();
             $success_message = 'تم إضافة الدفعة بنجاح';
         } catch (PDOException $e) {
@@ -90,7 +96,7 @@ include '../../includes/header.php';
                 
                 <div>
                     <label for="amount" class="block text-sm font-medium text-gray-700 mb-1">مبلغ الدفعة *</label>
-                    <input type="number" id="amount" name="amount" step="0.01" min="0" max="<?php echo $order['final_amount']; ?>" class="form-input" required>
+                    <input type="number" id="amount" name="amount" step="0.01" min="0" class="form-input" required>
                 </div>
                 
                 <div>

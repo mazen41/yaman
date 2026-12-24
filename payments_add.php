@@ -49,9 +49,20 @@ if ($customer_id > 0) {
     $customer = $stmt->fetch(PDO::FETCH_ASSOC);
     if (!$customer) { header('Location: ../customers/index.php'); exit(); }
     if ($invoice_id <= 0) {
-        $invoices_stmt = $db->prepare("SELECT ci.* FROM customer_invoices ci WHERE ci.customer_id = ? AND ci.status IN ('pending', 'partially_paid') ORDER BY ci.due_date ASC");
+        // Derive availability from remaining, not the stored status: a stale
+        // 'paid' must not hide an invoice whose total grew after payment.
+        $invoices_stmt = $db->prepare("SELECT ci.*, co.final_amount AS order_final_amount FROM customer_invoices ci LEFT JOIN customer_orders co ON ci.order_id = co.id WHERE ci.customer_id = ? AND ci.status <> 'cancelled' ORDER BY ci.due_date ASC");
         $invoices_stmt->execute([$customer_id]);
-        $unpaid_invoices = $invoices_stmt->fetchAll(PDO::FETCH_ASSOC);
+        $unpaid_invoices = [];
+        foreach ($invoices_stmt->fetchAll(PDO::FETCH_ASSOC) as $candidate) {
+            $candidate_total = isset($candidate['order_final_amount']) && $candidate['order_final_amount'] !== null
+                ? (float)$candidate['order_final_amount'] : (float)$candidate['total_amount'];
+            $paid_stmt = $db->prepare("SELECT COALESCE(SUM(amount),0) FROM customer_payments WHERE invoice_id = ?");
+            $paid_stmt->execute([$candidate['id']]);
+            if ($candidate_total - (float)$paid_stmt->fetchColumn() > 0.01) {
+                $unpaid_invoices[] = $candidate;
+            }
+        }
     }
 }
 
@@ -86,38 +97,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         try {
             $db->beginTransaction();
 
-            // ***** START: NEW VALIDATION LOGIC *****
-            // Check if payment amount exceeds the remaining balance for a specific invoice
-            if ($payment_invoice_id > 0) {
-                // 1. Get the invoice's total amount
-                $invoice_check_stmt = $db->prepare("SELECT total_amount FROM customer_invoices WHERE id = ?");
-                $invoice_check_stmt->execute([$payment_invoice_id]);
-                $invoice_total = $invoice_check_stmt->fetchColumn();
-
-                if ($invoice_total === false) {
-                    throw new Exception('الفاتورة المحددة غير موجودة.');
-                }
-
-                // 2. Calculate the total amount already paid for this invoice
-                $paid_check_stmt = $db->prepare("SELECT SUM(amount) FROM customer_payments WHERE invoice_id = ?");
-                $paid_check_stmt->execute([$payment_invoice_id]);
-                $total_paid = $paid_check_stmt->fetchColumn() ?? 0;
-
-                // 3. Calculate the current remaining amount
-                $current_remaining = $invoice_total - $total_paid;
-
-                // 4. Check if the new payment amount exceeds the remaining amount
-                // Use a small tolerance (0.001) for floating point comparisons
-                // Only validate if remaining amount is positive (to allow payments/adjustments on credit notes)
-                if ($current_remaining > 0 && $amount > ($current_remaining + 0.001)) {
-                    throw new Exception(
-                        'لا يمكن إضافة الدفعة. المبلغ المدفوع (' . number_format($amount, 2) . 
-                        ') أكبر من المبلغ المتبقي للفاتورة (' . number_format($current_remaining, 2) . ').'
-                    );
-                }
-            }
-            // ***** END: NEW VALIDATION LOGIC *****
-
+            // Overpayment above the remaining balance is allowed: the
+            // excess becomes customer credit (negative remaining).
 
             $receipt_path_for_db = null;
             // Handle receipt image upload
@@ -172,20 +153,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             
             $payment_id = $db->lastInsertId();
             
-            // Update invoice status logic
+            // Recompute invoice + order paid state from source.
             if ($payment_invoice_id > 0) {
-                $invoice_stmt = $db->prepare("SELECT total_amount FROM customer_invoices WHERE id = ?");
-                $invoice_stmt->execute([$payment_invoice_id]);
-                $invoice_total_after_payment = $invoice_stmt->fetchColumn();
-                
-                $paid_stmt = $db->prepare("SELECT SUM(amount) FROM customer_payments WHERE invoice_id = ?");
-                $paid_stmt->execute([$payment_invoice_id]);
-                $total_paid_after_payment = $paid_stmt->fetchColumn() ?? 0;
-                
-                $new_status = ($total_paid_after_payment >= $invoice_total_after_payment) ? 'paid' : 'partially_paid';
-                
-                $update_stmt = $db->prepare("UPDATE customer_invoices SET status = ?, updated_at = NOW() WHERE id = ?");
-                $update_stmt->execute([$new_status, $payment_invoice_id]);
+                require_once __DIR__ . '/includes/order_payment_state.php';
+                yaman_recompute_invoice_payment_state($db, $payment_invoice_id);
             }
 
             // Update bank account balance for transfer payments

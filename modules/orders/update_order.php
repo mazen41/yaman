@@ -1,6 +1,7 @@
 <?php
 session_start();
 require_once '../../config/database.php';
+require_once '../../includes/order_payment_state.php';
 header('Content-Type: application/json; charset=utf-8');
 
 if (!isset($_SESSION['user_id'])) {
@@ -104,6 +105,9 @@ try {
 
     $stmt = $db->prepare("UPDATE customer_orders SET subtotal = ?, discount_amount = ?, additional_discount = ?, tax_amount = ?, shipping_cost = ?, final_amount = ?, total_amount = ?, notes = ?, updated_at = NOW() WHERE id = ?");
     $stmt->execute([$subtotal, $damaged_discount, $additional_discount, $tax_amount, $shipping_cost, $final_amount, $final_amount, $_POST['notes'] ?? '', $order_id]);
+
+    // Total changed: sync the invoice total and recompute paid/remaining/status.
+    yaman_recompute_order_payment_state($db, $order_id, true);
 
     $db->commit();
     echo json_encode([

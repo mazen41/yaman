@@ -19,7 +19,7 @@ $invoice_id = intval($_GET['id']);
 // Fetch invoice data
 try {
     $stmt = $db->prepare("
-        SELECT ci.*, co.order_number, c.name as customer_name, c.customer_code, c.phone, c.email, c.address 
+        SELECT ci.*, co.order_number, co.final_amount AS order_final_amount, c.name as customer_name, c.customer_code, c.phone, c.email, c.address
         FROM customer_invoices ci
         LEFT JOIN customer_orders co ON ci.order_id = co.id
         LEFT JOIN customers c ON ci.customer_id = c.id
@@ -48,8 +48,15 @@ try {
         $total_paid += $payment['amount'];
     }
     
-    // Calculate remaining amount
-    $remaining_amount = $invoice['total_amount'] - $total_paid;
+    // Total is the order final_amount when linked; remaining may be negative
+    // (credit owed to the customer) and the status is derived from it.
+    $display_total = isset($invoice['order_final_amount']) && $invoice['order_final_amount'] !== null
+        ? (float)$invoice['order_final_amount'] : (float)$invoice['total_amount'];
+    $remaining_amount = round($display_total - $total_paid, 2);
+    $payment_state = ($invoice['status'] ?? '') === 'cancelled' ? 'cancelled'
+        : ($remaining_amount < -0.01 ? 'credit'
+        : (abs($remaining_amount) <= 0.01 ? 'paid'
+        : ($total_paid > 0.01 ? 'partially_paid' : 'pending')));
     
     // Get company information
     $company_stmt = $db->query("SELECT * FROM settings WHERE setting_key = 'company_info'");
@@ -184,7 +191,7 @@ try {
                         </tr>
                         <tr class="bg-gray-50">
                             <td colspan="2" class="py-3 px-4 text-left font-bold text-gray-800">المبلغ الإجمالي</td>
-                            <td class="py-3 px-4 text-right font-bold text-gray-800"><?php echo number_format($invoice['total_amount'], 0, '', ''); ?> ريال</td>
+                            <td class="py-3 px-4 text-right font-bold text-gray-800"><?php echo number_format($display_total, 0, '', ''); ?> ريال</td>
                         </tr>
                         <?php if ($total_paid > 0): ?>
                         <tr>
@@ -192,10 +199,15 @@ try {
                             <td class="py-3 px-4 text-right font-semibold text-sm text-amber-700"><?php echo number_format($total_paid, 0, '', ''); ?> ريال</td>
                         </tr>
                         <?php endif; ?>
-                        <?php if ($remaining_amount > 0): ?>
+                        <?php if ($remaining_amount > 0.01): ?>
                         <tr>
                             <td colspan="2" class="py-3 px-4 text-left font-semibold text-sm text-red-700">المبلغ المتبقي</td>
                             <td class="py-3 px-4 text-right font-semibold text-sm text-red-700"><?php echo number_format($remaining_amount, 0, '', ''); ?> ريال</td>
+                        </tr>
+                        <?php elseif ($remaining_amount < -0.01): ?>
+                        <tr>
+                            <td colspan="2" class="py-3 px-4 text-left font-semibold text-sm text-purple-700">مبلغ مستحق للعميل (رصيد)</td>
+                            <td class="py-3 px-4 text-right font-semibold text-sm text-purple-700"><?php echo number_format(abs($remaining_amount), 0, '', ''); ?> ريال</td>
                         </tr>
                         <?php endif; ?>
                     </tfoot>
@@ -208,8 +220,9 @@ try {
                     <div class="text-lg font-semibold text-gray-800">حالة الفاتورة:</div>
                     <div class="mr-2 px-3 py-1 rounded-full text-sm font-semibold
                     <?php 
-                        switch($invoice['status']) {
-                            case 'paid': echo 'bg-amber-100 text-amber-800'; break;
+                        switch($payment_state) {
+                            case 'paid': echo 'bg-green-100 text-green-800'; break;
+                            case 'credit': echo 'bg-purple-100 text-purple-800'; break;
                             case 'partially_paid': echo 'bg-yellow-100 text-yellow-800'; break;
                             case 'overdue': echo 'bg-red-100 text-red-800'; break;
                             case 'cancelled': echo 'bg-gray-100 text-gray-800'; break;
@@ -217,12 +230,12 @@ try {
                         }
                     ?>">
                         <?php 
-                        switch($invoice['status']) {
+                        switch($payment_state) {
                             case 'paid': echo 'مدفوعة'; break;
                             case 'partially_paid': echo 'مدفوعة جزئياً'; break;
-                            case 'overdue': echo 'متأخرة'; break;
+                            case 'credit': echo 'رصيد مستحق للعميل'; break;
                             case 'cancelled': echo 'ملغاة'; break;
-                            default: echo 'قيد الانتظار';
+                            default: echo 'غير مدفوعة';
                         }
                         ?>
                     </div>

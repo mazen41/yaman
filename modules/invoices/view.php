@@ -8,6 +8,7 @@ if (!isset($_SESSION['user_id'])) {
 
 require_once '../../config/database.php';
 require_once '../../includes/check_permissions.php';
+require_once '../../includes/order_payment_state.php';
 
 $page_title = 'عرض الفاتورة';
 $error_message = '';
@@ -75,14 +76,13 @@ try {
         ? (float) $invoice['order_final_amount']
         : ($original_amount - $main_discount - $additional_discount);
 
-    // المبلغ المدفوع
-    // نأخذ مجموع المدفوعات من جدول customer_payments، وإذا كان order_paid_amount أكبر نستخدمه حتى لا يحصل اختلاف
-    $payments_total = array_sum(array_column($payments, 'amount'));
-    $order_paid = (float) ($invoice['order_paid_amount'] ?? 0);
-    $total_paid = max($payments_total, $order_paid);
+    // المبلغ المدفوع: مجموع المدفوعات فقط (المصدر)، لا أكبر قيمة مخزنة.
+    $total_paid = round(array_sum(array_column($payments, 'amount')), 2);
 
-    // المبلغ المتبقي = المبلغ النهائي - المدفوع
-    $remaining_amount = $order_final_amount - $total_paid;
+    // المبلغ المتبقي = المبلغ النهائي - المدفوع (سالب = مستحق للعميل)
+    $derived_state = yaman_payment_state((float)$order_final_amount, $total_paid);
+    $remaining_amount = $derived_state['remaining'];
+    $payment_state = ($invoice['status'] ?? '') === 'cancelled' ? 'cancelled' : $derived_state['state'];
 
 } catch (PDOException $e) {
     $error_message = 'حدث خطأ أثناء استرجاع بيانات الفاتورة: ' . $e->getMessage();
@@ -195,6 +195,13 @@ include '../../includes/header.php';
                                     class="text-lg font-bold text-red-700"><?php echo number_format($remaining_amount, 2, '.', ','); ?>
                                     ريال</span>
                             </div>
+                        <?php elseif ($remaining_amount < -0.01): ?>
+                            <div class="flex justify-between items-center bg-purple-50 p-3 rounded-lg">
+                                <span class="text-md font-medium text-purple-700">مبلغ مستحق للعميل (رصيد):</span>
+                                <span
+                                    class="text-lg font-bold text-purple-700"><?php echo number_format(abs($remaining_amount), 2, '.', ','); ?>
+                                    ريال</span>
+                            </div>
                         <?php endif; ?>
                     </div>
                 </div>
@@ -207,8 +214,9 @@ include '../../includes/header.php';
                         <div class="p-6 border-b border-gray-200 flex justify-between items-center">
                             <h2 class="text-xl font-bold text-gray-800">المدفوعات المسجلة</h2>
                             <?php 
-                            // MODIFIED CONDITION: Show "Add Payment" only if remaining_amount > 0.01
-                            if ($remaining_amount > 0.01): 
+                            // إضافة دفعة only when money is actually remaining
+                            // (derived above, not the stored status).
+                            if ($remaining_amount > 0.01 && $payment_state !== 'cancelled'): 
                             ?>
                                 <a href="../payments/add.php?invoice_id=<?php echo $invoice_id; ?>"
                                     class="inline-flex items-center px-3 py-1 bg-blue-600 text-white text-sm rounded-md hover:bg-blue-700 transition">
@@ -272,34 +280,14 @@ include '../../includes/header.php';
                     <h3 class="text-lg font-bold text-gray-800 mb-4 border-b pb-3">معلومات الفاتورة</h3>
                     <div class="space-y-3 text-sm">
                         <div class="flex justify-between"><span class="text-gray-500">الحالة:</span> <span class="px-2 py-1 font-semibold rounded-full <?php
-                        switch ($invoice['status']) {
-                            case 'paid':
-                                echo 'bg-amber-100 text-amber-800';
-                                break;
-                            case 'partially_paid':
-                                echo 'bg-yellow-100 text-yellow-800';
-                                break;
-                            case 'cancelled':
-                                echo 'bg-red-100 text-red-800';
-                                break;
-                            default:
-                                echo 'bg-blue-100 text-blue-800';
+                        switch ($payment_state) {
+                            case 'paid': echo 'bg-green-100 text-green-800'; break;
+                            case 'partially_paid': echo 'bg-yellow-100 text-yellow-800'; break;
+                            case 'credit': echo 'bg-purple-100 text-purple-800'; break;
+                            case 'cancelled': echo 'bg-red-100 text-red-800'; break;
+                            default: echo 'bg-blue-100 text-blue-800';
                         }
-                        ?>"><?php
-                        switch ($invoice['status']) {
-                            case 'paid':
-                                echo 'مدفوعة';
-                                break;
-                            case 'partially_paid':
-                                echo 'مدفوعة جزئياً';
-                                break;
-                            case 'cancelled':
-                                echo 'ملغاة';
-                                break;
-                            default:
-                                echo 'قيد الانتظار';
-                        }
-                        ?></span></div>
+                        ?>"><?php echo htmlspecialchars(yaman_payment_state_label($payment_state)); ?></span></div>
                         <div class="flex justify-between"><span class="text-gray-500">رقم الطلب المرتبط:</span> <a
                                 href="../orders/view.php?id=<?php echo $invoice['order_id']; ?>"
                                 class="font-medium text-blue-600 hover:underline"><?php echo htmlspecialchars($invoice['order_number'] ?? '-'); ?></a>

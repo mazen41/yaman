@@ -12,6 +12,7 @@ if (!isset($_SESSION['user_id'])) {
 
 require_once '../../config/database.php';
 require_once 'order_hooks.php';
+require_once '../../includes/order_payment_state.php';
 
 // Get customer ID from query string
 $customer_id = isset($_GET['customer_id']) ? intval($_GET['customer_id']) : 0;
@@ -57,54 +58,19 @@ try {
         if ($invoice_id) {
             $results['invoices_created']++;
             
-            // If order is completed, create payment
-            if ($order['status'] === 'completed') {
-                $payment_id = create_payment_for_invoice($invoice_id, $order);
-                if ($payment_id) {
-                    $results['payments_created']++;
-                }
-            }
         }
     }
     
-    // Check for completed orders with invoices but no payments
-    $completed_orders_stmt = $db->prepare("
-        SELECT co.*, ci.id as invoice_id
-        FROM customer_orders co 
-        JOIN customer_invoices ci ON co.id = ci.order_id 
-        LEFT JOIN customer_payments cp ON ci.id = cp.invoice_id
-        WHERE co.customer_id = ? AND co.status = 'completed' AND cp.id IS NULL
-    ");
-    $completed_orders_stmt->execute([$customer_id]);
-    $completed_orders = $completed_orders_stmt->fetchAll(PDO::FETCH_ASSOC);
-    
-    // Create payments for completed orders
-    foreach ($completed_orders as $order) {
-        $payment_id = create_payment_for_invoice($order['invoice_id'], $order);
-        if ($payment_id) {
-            $results['payments_created']++;
-        }
+    // Recompute this customer's orders' paid state from source
+    // (total - payments). The old code forced invoice status from the order
+    // status (completed => paid, anything else => pending) and fabricated
+    // payment rows for completed orders. Cancelled orders/invoices are skipped.
+    $cust_orders_stmt = $db->prepare("SELECT id FROM customer_orders WHERE customer_id = ?");
+    $cust_orders_stmt->execute([$customer_id]);
+    foreach ($cust_orders_stmt->fetchAll(PDO::FETCH_COLUMN) as $oid) {
+        yaman_recompute_order_payment_state($db, (int)$oid);
     }
-    
-    // Update invoice statuses based on order statuses
-    $db->prepare("
-        UPDATE customer_invoices ci
-        JOIN customer_orders co ON ci.order_id = co.id
-        SET ci.status = 
-            CASE 
-                WHEN co.status = 'completed' THEN 'paid'
-                WHEN co.status = 'cancelled' THEN 'cancelled'
-                ELSE 'pending'
-            END,
-        ci.updated_at = NOW()
-        WHERE co.customer_id = ? AND ci.status != 
-            CASE 
-                WHEN co.status = 'completed' THEN 'paid'
-                WHEN co.status = 'cancelled' THEN 'cancelled'
-                ELSE 'pending'
-            END
-    ")->execute([$customer_id]);
-    
+
     // Redirect back with success message
     $success_message = "تمت المزامنة بنجاح: {$results['invoices_created']} فاتورة جديدة و {$results['payments_created']} دفعة جديدة";
     header("Location: $redirect_url?success=" . urlencode($success_message));

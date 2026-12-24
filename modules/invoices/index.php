@@ -25,15 +25,26 @@ $records_per_page = 10;
 $offset = ($page - 1) * $records_per_page;
 
 // Build query
-$query = "SELECT i.*, c.name as customer_name, c.customer_code, c.mobile_number, c.whatsapp_number, co.order_number 
-          FROM customer_invoices i 
+$derived_total = "COALESCE(co.final_amount, i.total_amount)";
+$derived_paid = "COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp WHERE cp.invoice_id = i.id), 0)";
+$derived_status = "CASE
+    WHEN i.status = 'cancelled' THEN 'cancelled'
+    WHEN ($derived_total - $derived_paid) < -0.01 THEN 'credit'
+    WHEN ABS($derived_total - $derived_paid) <= 0.01 THEN 'paid'
+    WHEN $derived_paid > 0.01 THEN 'partially_paid'
+    ELSE 'pending' END";
+$query = "SELECT i.*, c.name as customer_name, c.customer_code, c.mobile_number, c.whatsapp_number, co.order_number,
+          $derived_total AS display_total, $derived_paid AS display_paid,
+          ($derived_total - $derived_paid) AS display_remaining, $derived_status AS display_status
+          FROM customer_invoices i
           LEFT JOIN customers c ON i.customer_id = c.id 
           LEFT JOIN customer_orders co ON i.order_id = co.id 
           WHERE 1=1";
 $params = [];
 
 if ($status_filter) {
-    $query .= " AND i.status = ?";
+    // Filter on the derived state, not the stored status cache.
+    $query .= " AND ($derived_status) = ?";
     $params[] = $status_filter;
 }
 
@@ -61,7 +72,10 @@ if ($search) {
 }
 
 // Get total count for pagination
-$count_query = str_replace("SELECT i.*, c.name as customer_name, c.customer_code, c.mobile_number, c.whatsapp_number", "SELECT COUNT(*) as total", $query);
+$count_query = "SELECT COUNT(*) as total FROM customer_invoices i
+          LEFT JOIN customers c ON i.customer_id = c.id
+          LEFT JOIN customer_orders co ON i.order_id = co.id
+          WHERE 1=1" . substr($query, strpos($query, "WHERE 1=1") + strlen("WHERE 1=1"));
 $stmt = $db->prepare($count_query);
 $stmt->execute($params);
 $total_records = $stmt->fetch(PDO::FETCH_ASSOC)['total'];
@@ -81,16 +95,29 @@ $customers_stmt->execute();
 $customers = $customers_stmt->fetchAll(PDO::FETCH_ASSOC);
 
 // Get invoice statistics
-$stats_query = "SELECT 
+$stats_query = "SELECT
                 COUNT(*) as total_invoices,
-                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) as pending_count,
-                SUM(CASE WHEN status = 'partially_paid' THEN 1 ELSE 0 END) as partially_paid_count,
-                SUM(CASE WHEN status = 'paid' THEN 1 ELSE 0 END) as paid_count,
-                SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) as cancelled_count,
-                SUM(CASE WHEN status = 'overdue' THEN 1 ELSE 0 END) as overdue_count,
-                SUM(total_amount) as total_amount,
-                SUM(CASE WHEN status = 'paid' THEN total_amount ELSE 0 END) as paid_amount
-                FROM customer_invoices";
+                SUM(CASE WHEN ds = 'pending' THEN 1 ELSE 0 END) as pending_count,
+                SUM(CASE WHEN ds = 'partially_paid' THEN 1 ELSE 0 END) as partially_paid_count,
+                SUM(CASE WHEN ds = 'paid' THEN 1 ELSE 0 END) as paid_count,
+                SUM(CASE WHEN ds = 'credit' THEN 1 ELSE 0 END) as credit_count,
+                SUM(CASE WHEN ds = 'cancelled' THEN 1 ELSE 0 END) as cancelled_count,
+                SUM(CASE WHEN ds = 'overdue' THEN 1 ELSE 0 END) as overdue_count,
+                SUM(dt) as total_amount,
+                SUM(dp) as paid_amount
+                FROM (
+                    SELECT i.status AS stored_status,
+                           COALESCE(co.final_amount, i.total_amount) AS dt,
+                           COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp WHERE cp.invoice_id = i.id), 0) AS dp,
+                           CASE
+                               WHEN i.status = 'cancelled' THEN 'cancelled'
+                               WHEN (COALESCE(co.final_amount, i.total_amount) - COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp WHERE cp.invoice_id = i.id), 0)) < -0.01 THEN 'credit'
+                               WHEN ABS(COALESCE(co.final_amount, i.total_amount) - COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp WHERE cp.invoice_id = i.id), 0)) <= 0.01 THEN 'paid'
+                               WHEN COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp WHERE cp.invoice_id = i.id), 0) > 0.01 THEN 'partially_paid'
+                               ELSE 'pending' END AS ds
+                    FROM customer_invoices i
+                    LEFT JOIN customer_orders co ON i.order_id = co.id
+                ) derived";
 $stats_stmt = $db->prepare($stats_query);
 $stats_stmt->execute();
 $stats = $stats_stmt->fetch(PDO::FETCH_ASSOC);
@@ -255,6 +282,7 @@ include '../../includes/header.php';
                             <option value="paid" <?php echo $status_filter == 'paid' ? 'selected' : ''; ?>>مدفوعة</option>
                             <option value="cancelled" <?php echo $status_filter == 'cancelled' ? 'selected' : ''; ?>>ملغاة</option>
                             <option value="overdue" <?php echo $status_filter == 'overdue' ? 'selected' : ''; ?>>متأخرة</option>
+                            <option value="credit" <?php echo $status_filter == 'credit' ? 'selected' : ''; ?>>رصيد مستحق للعميل</option>
                         </select>
                     </div>
                     
@@ -339,13 +367,13 @@ include '../../includes/header.php';
                                 <?php echo number_format($invoice['tax_amount'], 0, '', ''); ?> ريال
                             </td>
                             <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">
-                                <?php echo number_format($invoice['total_amount'], 0, '', ''); ?> ريال
+                                <?php echo number_format($invoice['display_total'] ?? $invoice['total_amount'], 0, '', ''); ?> ريال
                             </td>
                             <td class="px-6 py-4 whitespace-nowrap">
                                 <?php
                                 $status_class = '';
                                 $status_text = '';
-                                switch ($invoice['status']) {
+                                switch ($invoice['display_status'] ?? $invoice['status']) {
                                     case 'pending':
                                         $status_class = 'status-pending';
                                         $status_text = 'قيد الانتظار';
@@ -365,6 +393,14 @@ include '../../includes/header.php';
                                     case 'overdue':
                                         $status_class = 'status-overdue';
                                         $status_text = 'متأخرة';
+                                        break;
+                                    case 'credit':
+                                        $status_class = 'status-overdue';
+                                        $status_text = 'رصيد مستحق للعميل';
+                                        break;
+                                    default:
+                                        $status_class = 'status-pending';
+                                        $status_text = 'غير مدفوعة';
                                         break;
                                 }
                                 ?>

@@ -26,6 +26,7 @@ if (!isset($_SESSION['user_id'])) {
 require_once '../../config/database.php';
 require_once '../../includes/check_permissions.php';
 require_once '../../includes/accounting_functions.php';
+require_once '../../includes/order_payment_state.php';
 
 header("Cache-Control: no-cache, must-revalidate");
 header("Pragma: no-cache");
@@ -129,14 +130,26 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && !empty($order)) {
                 abs($original_damaged_total_check - $posted_damaged_total_check) > 0.001
             );
 
+            // Line price edits: posted line totals vs the totals already stored.
+            // The subtotal is adjusted by this delta below, so editing a line's
+            // price (or adding/removing a line) moves the order total instead of
+            // being silently ignored.
+            $original_items_total_check = 0;
+            foreach ($original_items as $oi) { $original_items_total_check += floatval($oi['total_price'] ?? 0); }
+            $posted_items_total_check = 0;
+            foreach ($posted_items as $pi) { $posted_items_total_check += floatval($pi['total'] ?? 0); }
+            $items_total_delta = round($posted_items_total_check - $original_items_total_check, 2);
+
             $preserve_financial_values = !$manual_override &&
                                          abs(floatval($order['shipping_cost']) - $shipping_cost) <= 0.001 &&
                                          abs(floatval($order['additional_discount']) - $additional_discount) <= 0.001 &&
-                                         !$damaged_items_changed;
+                                         !$damaged_items_changed &&
+                                         abs($items_total_delta) <= 0.001;
 
             // --- 1. Calculate New Totals (or preserve original values) ---
-            // Always preserve subtotal from DB - items are never used for calculations
-            $subtotal_amount = floatval($order['subtotal_amount']);
+            // Subtotal from DB, adjusted by any line-total change posted in this edit.
+            // (Manual override replaces it further below.)
+            $subtotal_amount = floatval($order['subtotal_amount']) + ($manual_override ? 0 : $items_total_delta);
             $new_total_quantity = 0;
             foreach ($posted_items as $item) {
                 $new_total_quantity += intval($item['quantity'] ?? 0);
@@ -236,14 +249,14 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && !empty($order)) {
                 $order_id,
             ]);
 
-            // --- 3. Sync Invoice ---
-            if (!$preserve_financial_values) {
-                $invoice_base_amount  = $total_amount;
-                $invoice_tax_amount   = $invoice_base_amount * 0.15;
-                $invoice_total_amount = $invoice_base_amount + $invoice_tax_amount;
-                $db->prepare("UPDATE customer_invoices SET amount = ?, tax_amount = ?, total_amount = ?, updated_at = NOW() WHERE order_id = ?")
-                   ->execute([$invoice_base_amount, $invoice_tax_amount, $invoice_total_amount, $order_id]);
-            }
+            // --- 3. Sync Invoice + paid state ---
+            // Invoice total is the order final_amount (shipping included, tax 0),
+            // exactly as the invoice is created. Paid / remaining / status are
+            // then recomputed from the payments table, so adding shipping to a
+            // fully paid order makes it partially paid with the shipping as the
+            // remaining amount, and lowering the total below what was paid
+            // leaves a negative remaining (credit owed to the customer).
+            yaman_recompute_order_payment_state($db, $order_id, !$preserve_financial_values);
 
             // --- 4. Update Order Items (Preserve sorting status) ---
             // Build a map of existing items by their ID

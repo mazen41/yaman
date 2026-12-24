@@ -93,6 +93,7 @@ function getInvoiceStatusText($status) {
         'partially_paid' => 'مدفوعة جزئياً',
         'overdue' => 'متأخرة',
         'cancelled' => 'ملغية',
+        'credit' => 'رصيد مستحق للعميل',
         'refunded' => 'مستردة'
     ];
     
@@ -111,6 +112,7 @@ function getInvoiceStatusColor($status) {
         'partially_paid' => 'bg-blue-100 text-blue-800',
         'overdue' => 'bg-red-100 text-red-800',
         'cancelled' => 'bg-gray-100 text-gray-800',
+        'credit' => 'bg-purple-100 text-purple-800',
         'refunded' => 'bg-purple-100 text-purple-800'
     ];
     
@@ -131,7 +133,10 @@ function getInvoiceStatusBadge($remaining_amount, $total_amount) {
     $remaining_amount = (float) $remaining_amount;
     $total_amount = (float) $total_amount;
 
-    if ($remaining_amount <= 0 && $total_amount > 0) {
+    if ($remaining_amount < -0.01) {
+        // Paid more than the total: money owed back to the customer, not "paid".
+        return '<span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-purple-100 text-purple-800">رصيد مستحق للعميل</span>';
+    } elseif (abs($remaining_amount) <= 0.01 && $total_amount > 0) {
         return '<span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-green-100 text-green-800">مدفوعة بالكامل</span>';
     } elseif ($total_amount > $remaining_amount && $remaining_amount > 0) {
         return '<span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-yellow-100 text-yellow-800">مدفوعة جزئياً</span>';

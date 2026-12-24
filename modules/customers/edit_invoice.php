@@ -18,6 +18,7 @@ if (!isset($_SESSION['user_id'])) {
 
 // --- 2. DATABASE & CONFIGURATION ---
 require_once '../../config/database.php';
+require_once '../../includes/order_payment_state.php';
 
 $page_title = 'تعديل الفاتورة'; // Default title
 $error_message = '';
@@ -46,7 +47,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $notes = filter_input(INPUT_POST, 'notes', FILTER_SANITIZE_STRING);
 
     // Server-side validation
-    $allowed_statuses = ['pending', 'paid', 'partially_paid', 'cancelled', 'overdue'];
+    $allowed_statuses = ['pending', 'paid', 'partially_paid', 'cancelled', 'overdue', 'credit'];
     if (!$customer_id || !$status || !in_array($status, $allowed_statuses) || $amount === false) {
         $error_message = "الرجاء تعبئة الحقول المطلوبة بشكل صحيح.";
     } else {
@@ -83,6 +84,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             // Execute the update
             if ($stmt->execute()) {
+                // Re-derive paid/remaining/status from source. For an invoice
+                // linked to an order the order final_amount is the total, so
+                // the manual amounts above cannot leave the order, invoice
+                // and reports disagreeing. An explicit 'cancelled' is kept
+                // (the helper never resurrects a cancelled invoice); setting
+                // any other status on a cancelled invoice un-cancels it and
+                // the state is recomputed.
+                if ($status !== 'cancelled') {
+                    yaman_recompute_invoice_payment_state($db, (int)$invoice_id, true);
+                }
                 $_SESSION['success_message'] = "تم تحديث الفاتورة بنجاح!";
                 header('Location: show_invoices.php');
                 exit();

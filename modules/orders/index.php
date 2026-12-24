@@ -104,7 +104,7 @@ $sort_options = [
     'order_date' => 'o.order_date',
     'final_amount' => 'o.final_amount',
     'total_quantity' => 'total_quantity',
-    'remaining_amount' => '(o.final_amount - o.paid_amount)'
+    'remaining_amount' => '(o.final_amount - COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp JOIN customer_invoices ci2 ON cp.invoice_id = ci2.id WHERE ci2.order_id = o.id), 0))'
 ];
 $sort_column = $sort_options[$sort_by] ?? 'o.created_at';
 $sort_direction = ($sort_dir === 'ASC') ? 'ASC' : 'DESC';
@@ -144,7 +144,7 @@ try {
                         COALESCE(o.subtotal_amount, 0) as subtotal_amount,
                         COALESCE(o.discount_amount, 0) as discount_amount,
                         COALESCE(o.final_amount, 0) as final_amount,
-                        COALESCE(o.paid_amount, 0) as paid_amount,
+                        COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp JOIN customer_invoices ci2 ON cp.invoice_id = ci2.id WHERE ci2.order_id = o.id), 0) as paid_amount,
                         COALESCE((SELECT SUM(oi.quantity) FROM order_items oi WHERE oi.order_id = o.id), 0) as total_quantity,
                         (SELECT COALESCE(SUM(oi_sort.quantity), 0) FROM order_items oi_sort WHERE oi_sort.order_id = o.id) as sorting_total_items,
                         (SELECT COALESCE(SUM(oi_sort.quantity), 0) FROM order_items oi_sort WHERE oi_sort.order_id = o.id AND oi_sort.status = 'scanned') as sorting_sorted_items,
@@ -241,11 +241,11 @@ try {
         $params = array_merge($params, [$search_param, $search_param, $search_param]);
     }
     if ($remaining_filter === 'has_remaining') {
-        $query .= " AND (o.final_amount - o.paid_amount) > 0.01";
-        $count_query .= " AND (o.final_amount - o.paid_amount) > 0.01";
+        $query .= " AND (o.final_amount - COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp JOIN customer_invoices ci2 ON cp.invoice_id = ci2.id WHERE ci2.order_id = o.id), 0)) > 0.01";
+        $count_query .= " AND (o.final_amount - COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp JOIN customer_invoices ci2 ON cp.invoice_id = ci2.id WHERE ci2.order_id = o.id), 0)) > 0.01";
     } elseif ($remaining_filter === 'fully_paid') {
-        $query .= " AND (o.final_amount - o.paid_amount) <= 0.01";
-        $count_query .= " AND (o.final_amount - o.paid_amount) <= 0.01";
+        $query .= " AND ABS(o.final_amount - COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp JOIN customer_invoices ci2 ON cp.invoice_id = ci2.id WHERE ci2.order_id = o.id), 0)) <= 0.01";
+        $count_query .= " AND ABS(o.final_amount - COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp JOIN customer_invoices ci2 ON cp.invoice_id = ci2.id WHERE ci2.order_id = o.id), 0)) <= 0.01";
     }
 
     // Get total count for pagination

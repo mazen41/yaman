@@ -32,19 +32,16 @@ try {
             c.name AS customer_name,
             u.username AS created_by_user,
             
-            -- CORRECTED: Combine initial order payment + later invoice payments
+            -- Total: the order final_amount when linked (same total as the
+            -- order page), otherwise the invoice's own total.
+            COALESCE(co.final_amount, ci.total_amount) as display_total,
+            -- Paid: SUM(payments) only. The old query added co.paid_amount
+            -- (itself the sum of payments) on top, double-counting every payment.
+            COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp WHERE cp.invoice_id = ci.id), 0) as paid_amount,
+            -- Remaining: total - paid, negative = credit owed to the customer.
             (
-                COALESCE(co.paid_amount, 0) + 
+                COALESCE(co.final_amount, ci.total_amount) -
                 COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp WHERE cp.invoice_id = ci.id), 0)
-            ) as paid_amount,
-            
-            -- CORRECTED: Recalculate remaining amount based on the true total paid
-            (
-                ci.total_amount - 
-                (
-                    COALESCE(co.paid_amount, 0) + 
-                    COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp WHERE cp.invoice_id = ci.id), 0)
-                )
             ) as remaining_amount
             
         FROM 
@@ -77,7 +74,13 @@ try {
 
 // **UPDATED**: This function now considers the remaining amount for accurate status coloring.
 function getStatusClass($status, $remaining_amount) {
-    if ($remaining_amount <= 0) {
+    if ($status === 'cancelled') {
+        return 'status-cancelled';
+    }
+    if ($remaining_amount < -0.01) {
+        return 'status-cancelled'; // credit owed to customer (purple via inline label below)
+    }
+    if (abs($remaining_amount) <= 0.01) {
         return 'status-paid'; // Green if fully paid
     }
     switch (strtolower($status)) {
@@ -187,12 +190,17 @@ include '../../includes/header.php';
                     </thead>
                     <tbody>
                         <?php foreach ($invoices as $invoice): 
-                            // Determine the final status text based on real financial data
-                            $status_text = $invoice['status'];
-                            if ($invoice['remaining_amount'] <= 0) {
-                                $status_text = 'Paid';
+                            // Status text derived from remaining, not stored status
+                            if ($invoice['status'] === 'cancelled') {
+                                $status_text = 'ملغاة';
+                            } elseif ($invoice['remaining_amount'] < -0.01) {
+                                $status_text = 'رصيد مستحق للعميل';
+                            } elseif (abs($invoice['remaining_amount']) <= 0.01) {
+                                $status_text = 'مدفوعة';
                             } elseif ($invoice['paid_amount'] > 0) {
-                                $status_text = 'Partially Paid';
+                                $status_text = 'مدفوعة جزئياً';
+                            } else {
+                                $status_text = 'غير مدفوعة';
                             }
                         ?>
                             <tr class="hover:bg-gray-50">
@@ -203,15 +211,16 @@ include '../../includes/header.php';
                                         <?php echo htmlspecialchars(str_replace('_', ' ', $status_text)); ?>
                                     </span>
                                 </td>
-                                <td><strong><?php echo number_format($invoice['total_amount'] ?? 0, 0, '', ''); ?> ر.س</strong></td>
+                                <td><strong><?php echo number_format($invoice['display_total'] ?? $invoice['total_amount'] ?? 0, 0, '', ''); ?> ر.س</strong></td>
                                 <td class="font-semibold text-amber-600"><?php echo number_format($invoice['paid_amount'] ?? 0, 0, '', ''); ?> ر.س</td>
                                 <td class="font-semibold text-red-600"><?php echo number_format($invoice['remaining_amount'] ?? 0, 0, '', ''); ?> ر.س</td>
                                 <td><?php echo $invoice['due_date'] ? date('Y-m-d', strtotime($invoice['due_date'])) : '—'; ?></td>
                                 <td>
                                     <a href="view_invoice.php?id=<?php echo $invoice['id']; ?>" class="btn btn-sm btn-primary" title="عرض"><i class="fas fa-eye"></i></a>
                                     <a href="edit_invoice.php?id=<?php echo $invoice['id']; ?>" class="btn btn-sm btn-secondary" title="تعديل"><i class="fas fa-edit"></i></a>
-                                    <!-- Add a link to add payment directly for this invoice -->
+                                    <?php if ($invoice['remaining_amount'] > 0.01 && $invoice['status'] !== 'cancelled'): ?>
                                     <a href="../payments/add.php?invoice_id=<?php echo $invoice['id']; ?>" class="btn btn-sm" style="background-color: #28a745; color:white;" title="إضافة دفعة"><i class="fas fa-plus"></i></a>
+                                    <?php endif; ?>
                                 </td>
                             </tr>
                         <?php endforeach; ?>

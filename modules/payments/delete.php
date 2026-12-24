@@ -9,6 +9,7 @@ if (!isset($_SESSION['user_id'])) {
 require_once '../../config/database.php';
 require_once '../../includes/check_permissions.php';
 require_once '../../includes/accounting_functions.php';
+require_once '../../includes/order_payment_state.php';
 
 // Enforce permission: only users with payments_edit can delete
 if (!hasPermission($_SESSION['user_id'], 'payments', 'edit')) {
@@ -43,55 +44,9 @@ try {
     $bank_account_id = $payment['payment_method'] === 'transfer' ? ($payment['bank_account_id'] ?? null) : null;
     $amount          = (float)($payment['amount'] ?? 0);
 
-    // Check if the payment is linked to an invoice
-    if (!empty($invoice_id)) {
-        // ===================================================================
-        // START: *** NEW LOGIC TO UPDATE ORDER'S PAID AMOUNT ***
-        // ===================================================================
-        // 1) Find the order associated with the invoice
-        $order_stmt = $db->prepare("SELECT order_id FROM customer_invoices WHERE id = ?");
-        $order_stmt->execute([$invoice_id]);
-        $order_id = $order_stmt->fetchColumn();
-
-        // 2) If an order is found and the payment amount is > 0, decrease the order's paid_amount
-        if ($order_id && $amount > 0) {
-            // Use GREATEST(0, ...) to prevent paid_amount from ever being negative
-            $update_order_stmt = $db->prepare(
-                "UPDATE customer_orders 
-                 SET paid_amount = GREATEST(0, COALESCE(paid_amount, 0) - ?) 
-                 WHERE id = ?"
-            );
-            $update_order_stmt->execute([$amount, $order_id]);
-        }
-        // ===================================================================
-        // END: *** NEW LOGIC TO UPDATE ORDER'S PAID AMOUNT ***
-        // ===================================================================
-
-        // 3) Reverse effect on invoice status
-        // Get invoice total
-        $inv_stmt = $db->prepare('SELECT total_amount FROM customer_invoices WHERE id = ? FOR UPDATE');
-        $inv_stmt->execute([$invoice_id]);
-        $invoice_total = $inv_stmt->fetchColumn();
-
-        if ($invoice_total !== false) {
-            // Sum payments excluding this one
-            $paid_stmt = $db->prepare('SELECT COALESCE(SUM(amount),0) FROM customer_payments WHERE invoice_id = ? AND id <> ?');
-            $paid_stmt->execute([$invoice_id, $payment_id]);
-            $total_paid = (float)$paid_stmt->fetchColumn();
-
-            $new_status = 'pending';
-            if ($total_paid <= 0) {
-                $new_status = 'pending';
-            } elseif ($total_paid + 0.001 >= $invoice_total) {
-                $new_status = 'paid';
-            } else {
-                $new_status = 'partially_paid';
-            }
-
-            $update_inv = $db->prepare('UPDATE customer_invoices SET status = ?, updated_at = NOW() WHERE id = ?');
-            $update_inv->execute([$new_status, $invoice_id]);
-        }
-    }
+    // Paid state is recomputed after the payment row is deleted (below),
+    // from total - SUM(payments). The old GREATEST(0,...) decrement and the
+    // status comparison against customer_invoices.total_amount are gone.
 
     // 4) Reverse bank account balance for transfer
     if (!empty($bank_account_id) && $amount > 0) {
@@ -111,6 +66,11 @@ try {
     // 6) Delete the payment itself
     $del_stmt = $db->prepare('DELETE FROM customer_payments WHERE id = ?');
     $del_stmt->execute([$payment_id]);
+
+    // 7) Recompute order + invoice paid state without this payment.
+    if (!empty($invoice_id)) {
+        yaman_recompute_invoice_payment_state($db, (int)$invoice_id);
+    }
 
     $db->commit();
 

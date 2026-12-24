@@ -28,6 +28,7 @@ if (!isset($_SESSION['user_id'])) {
 require_once '../../config/database.php';
 require_once '../../includes/check_permissions.php';
 require_once '../../includes/accounting_functions.php';
+require_once '../../includes/order_payment_state.php';
 
 // Only users with payments_edit can edit
 if (!hasPermission($_SESSION['user_id'], 'payments', 'edit')) {
@@ -188,59 +189,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && empty($error_message)) {
                 $payment_id
             ]);
 
-            // ===================================================================
-            // START: *** FIX - UPDATE ORDER'S PAID AMOUNT ***
-            // ===================================================================
-            // 3) If the payment is linked to an invoice, update the corresponding order's paid_amount
+            // Recompute order + invoice paid state from the payments table
+            // (total - paid; negative remaining = credit owed to customer).
+            // The old delta/GREATEST(0,...) update could never represent that.
             if (!empty($invoice_id)) {
-                // Find the order associated with the invoice
-                $order_stmt = $db->prepare("SELECT order_id FROM customer_invoices WHERE id = ?");
-                $order_stmt->execute([$invoice_id]);
-                $order_id = $order_stmt->fetchColumn();
-
-                // If an order is found, adjust its paid_amount by the difference
-                if ($order_id) {
-                    $amount_difference = $new_amount - $old_amount;
-
-                    // Only run the update if there's an actual change in amount
-                    if (abs($amount_difference) > 0.001) { // Use tolerance for float comparison
-                        $update_order_stmt = $db->prepare(
-                            "UPDATE customer_orders
-                             SET paid_amount = GREATEST(0, COALESCE(paid_amount, 0) + ?)
-                             WHERE id = ?"
-                        );
-                        $update_order_stmt->execute([$amount_difference, $order_id]);
-                    }
-                }
-            }
-            // ===================================================================
-            // END: *** FIX - UPDATE ORDER'S PAID AMOUNT ***
-            // ===================================================================
-            
-            // 4) Recompute invoice status if invoice_id exists
-            if (!empty($invoice_id)) {
-                $inv_stmt_lock = $db->prepare('SELECT total_amount FROM customer_invoices WHERE id = ? FOR UPDATE');
-                $inv_stmt_lock->execute([$invoice_id]);
-                $invoice_total = $inv_stmt_lock->fetchColumn();
-                
-                if ($invoice_total !== false) {
-                    // Recalculate total paid for this invoice (including the updated payment)
-                    $paid_stmt_recalc = $db->prepare('SELECT COALESCE(SUM(amount),0) FROM customer_payments WHERE invoice_id = ?');
-                    $paid_stmt_recalc->execute([$invoice_id]);
-                    $total_paid_recalc = (float)$paid_stmt_recalc->fetchColumn();
-
-                    $new_status = 'pending';
-                    if ($total_paid_recalc <= 0.001) {
-                        $new_status = 'pending';
-                    } elseif ($total_paid_recalc >= ($invoice_total - 0.001)) {
-                        $new_status = 'paid';
-                    } else {
-                        $new_status = 'partially_paid';
-                    }
-
-                    $update_inv = $db->prepare('UPDATE customer_invoices SET status = ?, updated_at = NOW() WHERE id = ?');
-                    $update_inv->execute([$new_status, $invoice_id]);
-                }
+                yaman_recompute_invoice_payment_state($db, (int)$invoice_id);
             }
 
             // 5) Recreate accounting entries

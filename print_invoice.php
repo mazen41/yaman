@@ -24,7 +24,8 @@ if (!$customer) {
 
 // Get invoice details
 $stmt = $db->prepare("
-    SELECT ci.*, co.order_number 
+    SELECT ci.*, co.order_number, co.final_amount AS order_final_amount,
+           COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp WHERE cp.invoice_id = ci.id), 0) AS payments_paid
     FROM customer_invoices ci
     LEFT JOIN customer_orders co ON ci.order_id = co.id
     WHERE ci.id = ? AND ci.customer_id = ?
@@ -35,6 +36,15 @@ $invoice = $stmt->fetch(PDO::FETCH_ASSOC);
 if (!$invoice) {
     die('Invoice not found.');
 }
+// Derived paid state (total = order final_amount when linked).
+$display_total = isset($invoice['order_final_amount']) && $invoice['order_final_amount'] !== null
+    ? (float)$invoice['order_final_amount'] : (float)$invoice['total_amount'];
+$display_paid = (float)($invoice['payments_paid'] ?? 0);
+$display_remaining = round($display_total - $display_paid, 2);
+$display_status = ($invoice['status'] ?? '') === 'cancelled' ? 'cancelled'
+    : ($display_remaining < -0.01 ? 'credit'
+    : (abs($display_remaining) <= 0.01 ? 'paid'
+    : ($display_paid > 0.01 ? 'partially_paid' : 'pending')));
 
 // Get company info from system_settings
 try {
@@ -108,8 +118,8 @@ try {
                 <p><strong>رقم الطلب:</strong> <?php echo isset($invoice['order_number']) ? htmlspecialchars(formatOrderNumber($invoice['order_number'])) : '-'; ?></p>
                 <p><strong>التاريخ:</strong> <?php echo date('Y-m-d', strtotime($invoice['created_at'])); ?></p>
                 <p><strong>الحالة:</strong> 
-                    <span style="color: <?php echo $invoice['status'] == 'paid' ? 'green' : 'orange'; ?>">
-                        <?php echo getInvoiceStatusText($invoice['status'] ?? 'pending'); ?>
+                    <span style="color: <?php echo $display_status == 'paid' ? 'green' : 'orange'; ?>">
+                        <?php echo getInvoiceStatusText($display_status); ?>
                     </span>
                 </p>
             </div>
@@ -136,16 +146,16 @@ try {
                 <?php endif; ?>
                 <tr class="final">
                     <td class="label">المبلغ الإجمالي</td>
-                    <td class="amount"><?php echo number_format($invoice['total_amount'], 2); ?> ريال</td>
+                    <td class="amount"><?php echo number_format($display_total, 2); ?> ريال</td>
                 </tr>
                 <tr>
                     <td class="label">المدفوع</td>
-                    <td class="amount" style="color: green;"><?php echo number_format($invoice['paid_amount'] ?? 0, 2); ?> ريال</td>
+                    <td class="amount" style="color: green;"><?php echo number_format($display_paid, 2); ?> ريال</td>
                 </tr>
                 <tr>
                     <td class="label">المتبقي</td>
-                    <td class="amount" style="color: <?php echo $invoice['remaining_amount'] > 0 ? 'red' : 'green'; ?>;">
-                        <?php echo number_format($invoice['remaining_amount'] ?? 0, 2); ?> ريال
+                    <td class="amount" style="color: <?php echo $display_remaining > 0.01 ? 'red' : 'green'; ?>;">
+                        <?php echo number_format($display_remaining, 2); ?> ريال<?php echo $display_remaining < -0.01 ? ' (مستحق للعميل)' : ''; ?>
                     </td>
                 </tr>
             </table>

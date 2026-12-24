@@ -517,8 +517,17 @@ include '../../includes/header.php';
                         <div class="info-row"><span class="info-label">تكلفة الشحن</span><span class="info-value dir-ltr"><?php echo number_format($order['shipping_cost'], 0, ',', '.'); ?> ريال يمني</span></div>
                         <div class="bg-gray-50 p-3 rounded-lg mt-2 border border-gray-200">
                             <div class="flex justify-between items-center mb-2"><span class="text-gray-700 font-bold text-lg">الإجمالي النهائي</span><span class="text-indigo-600 font-bold text-xl dir-ltr"><?php echo number_format($order['final_amount'], 0, ',', '.'); ?> ريال يمني</span></div>
-                            <div class="flex justify-between items-center text-sm text-green-600"><span>المدفوع</span><span class="dir-ltr"><?php echo number_format($order['paid_amount'], 0, ',', '.'); ?> ريال يمني</span></div>
-                            <div class="flex justify-between items-center text-sm text-red-600 font-semibold mt-1"><span>المتبقي</span><span class="dir-ltr"><?php echo number_format($order['final_amount'] - $order['paid_amount'], 0, ',', '.'); ?> ريال يمني</span></div>
+                            <?php
+                            // Paid from the payments table (fetched above), not the cache.
+                            $derived_paid = round(array_sum(array_column($payments, 'amount')), 2);
+                            $derived_remaining = round((float)$order['final_amount'] - $derived_paid, 2);
+                            ?>
+                            <div class="flex justify-between items-center text-sm text-green-600"><span>المدفوع</span><span class="dir-ltr"><?php echo number_format($derived_paid, 0, ',', '.'); ?> ريال يمني</span></div>
+                            <?php if ($derived_remaining < -0.01): ?>
+                            <div class="flex justify-between items-center text-sm text-purple-700 font-semibold mt-1"><span>مبلغ مستحق للعميل (رصيد)</span><span class="dir-ltr"><?php echo number_format(abs($derived_remaining), 0, ',', '.'); ?> ريال يمني</span></div>
+                            <?php else: ?>
+                            <div class="flex justify-between items-center text-sm text-red-600 font-semibold mt-1"><span>المتبقي</span><span class="dir-ltr"><?php echo number_format($derived_remaining, 0, ',', '.'); ?> ريال يمني</span></div>
+                            <?php endif; ?>
                         </div>
                     </div>
                 </div>

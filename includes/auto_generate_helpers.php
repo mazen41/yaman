@@ -2,6 +2,7 @@
 /**
  * Auto-Generate Helper Functions
  */
+require_once __DIR__ . '/order_payment_state.php';
 
 /**
  * Generate unique customer code.
@@ -108,13 +109,11 @@ function createInvoiceForOrder($db, $orderId, $userId = null) {
         $paidAmount = $order['paid_amount'] ?? 0;
         $remainingAmount = $finalAmount - $paidAmount;
 
-        // Determine invoice status
-        $status = 'pending';
-        if ($finalAmount > 0 && $paidAmount >= $finalAmount) {
-            $status = 'paid';
-        } elseif ($paidAmount > 0) {
-            $status = 'partially_paid';
-        }
+        // Determine invoice status from total - paid (negative remaining is
+        // credit owed to the customer, not "paid").
+        $derived = yaman_payment_state((float)$finalAmount, (float)$paidAmount);
+        $status = yaman_invoice_status_value($db, $derived['state']);
+        $remainingAmount = $derived['remaining'];
 
         // ===================================================================
         // THIS IS THE CORRECTED PART

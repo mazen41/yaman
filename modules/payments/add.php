@@ -29,6 +29,7 @@ if (!isset($_SESSION['user_id'])) {
 
 require_once '../../config/database.php';
 require_once '../../includes/accounting_functions.php';
+require_once '../../includes/order_payment_state.php';
 
 $page_title = 'إضافة دفعة جديدة';
 $error_message = '';
@@ -103,9 +104,9 @@ if ($invoice_id > 0) {
     $paid_stmt->execute([$invoice_id]);
     $total_paid_for_invoice = (float)($paid_stmt->fetchColumn() ?? 0);
     
-    // Calculate remaining balance
-    $remaining_amount = $total_amount_for_invoice - $total_paid_for_invoice;
-    if ($remaining_amount < 0) $remaining_amount = 0; // Prevent negative values due to float precision
+    // Remaining balance: negative means money owed back to the customer.
+    // Never clamp it to zero.
+    $remaining_amount = round($total_amount_for_invoice - $total_paid_for_invoice, 2);
 }
 
 // Fetch Customer Data and Unpaid Invoices if customer_id is provided (and no specific invoice was selected)
@@ -131,8 +132,8 @@ if ($customer_id > 0) { // Check for customer_id regardless of invoice presence
                 co.additional_discount
             FROM customer_invoices ci 
             LEFT JOIN customer_orders co ON ci.order_id = co.id
-            WHERE ci.customer_id = ? 
-            AND ci.status IN ('pending', 'partially_paid') 
+            WHERE ci.customer_id = ?
+            AND ci.status <> 'cancelled'
             ORDER BY ci.due_date ASC
         ");
         $invoices_stmt->execute([$customer_id]);
@@ -335,47 +336,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             // END NEW Customer Card Update
 
-            // Update Invoice Status AND Order Paid Amount if a specific invoice was linked
+            // Recompute invoice + order paid state from source. Total is the
+            // order final_amount; remaining may go negative (overpayment is
+            // allowed and becomes customer credit). The old code compared
+            // against customer_invoices.total_amount only and never updated
+            // the invoice paid_amount / remaining_amount caches.
             if ($payment_invoice_id > 0) {
-                $inv_detail_stmt = $db->prepare("SELECT total_amount, order_id FROM customer_invoices WHERE id = ?");
-                $inv_detail_stmt->execute([$payment_invoice_id]);
-                $inv_details = $inv_detail_stmt->fetch(PDO::FETCH_ASSOC);
-                
-                if (!$inv_details) {
-                     throw new Exception("لم يتم العثور على تفاصيل الفاتورة أثناء تحديث الحالة.");
-                }
-
-                $invoice_total_amount = (float)($inv_details['total_amount'] ?? 0);
-                $order_id_to_update = (int)($inv_details['order_id'] ?? 0);
-
-                $pd_stmt_recalc = $db->prepare("SELECT COALESCE(SUM(amount),0) FROM customer_payments WHERE invoice_id = ?");
-                $pd_stmt_recalc->execute([$payment_invoice_id]);
-                $new_total_paid_on_invoice = (float)($pd_stmt_recalc->fetchColumn() ?? 0);
-                
-                // 1. Update Invoice Status
-                $new_status = 'pending'; // Default status
-                if ($new_total_paid_on_invoice >= ($invoice_total_amount - 0.5)) { // Fully paid (with tolerance)
-                    $new_status = 'paid';
-                } else { // Partially paid
-                    $new_status = 'partially_paid';
-                }
-
-                $db->prepare("UPDATE customer_invoices SET status = ?, updated_at = NOW() WHERE id = ?")
-                   ->execute([$new_status, $payment_invoice_id]);
-
-                // 2. UPDATE ORDER PAID_AMOUNT
-                if ($order_id_to_update > 0) {
-                    $order_paid_recalc_stmt = $db->prepare("
-                        SELECT COALESCE(SUM(cp.amount), 0)
-                        FROM customer_payments cp
-                        JOIN customer_invoices ci ON cp.invoice_id = ci.id
-                        WHERE ci.order_id = ?
-                    ");
-                    $order_paid_recalc_stmt->execute([$order_id_to_update]);
-                    $new_order_paid_amount = (float)($order_paid_recalc_stmt->fetchColumn() ?? 0);
-
-                    $db->prepare("UPDATE customer_orders SET paid_amount = ?, updated_at = NOW() WHERE id = ?")
-                       ->execute([$new_order_paid_amount, $order_id_to_update]);
+                $recomputed = yaman_recompute_invoice_payment_state($db, $payment_invoice_id);
+                if ($recomputed === null) {
+                    throw new Exception("لم يتم العثور على تفاصيل الفاتورة أثناء تحديث الحالة.");
                 }
             }
 

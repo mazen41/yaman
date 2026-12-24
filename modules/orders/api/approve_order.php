@@ -21,6 +21,7 @@ require_once '../../../config/database.php';
 require_once '../../../includes/check_permissions.php';
 require_once '../../../includes/accounting_functions.php';
 require_once '../../../includes/auto_generate_helpers.php'; // Ensure this is included for generateOrderNumber and createInvoiceForOrder
+require_once '../../../includes/order_payment_state.php';
 
 if (!canApproveOrderApprovals($_SESSION['user_id'])) {
     $_SESSION['error_message'] = 'ليس لديك صلاحية لإجراء الموافقة.';
@@ -450,18 +451,10 @@ try {
         }
 
         // --- UPDATE INVOICE PAID AMOUNT AND STATUS ---
-        // Fetch current invoice total and update paid amount
-        $db->prepare("UPDATE customer_invoices SET paid_amount = paid_amount + ? WHERE id = ?")->execute([$final_data['paid_amount'], $invoice_id]);
-        $current_invoice_total = (float)$db->query("SELECT total_amount FROM customer_invoices WHERE id = $invoice_id")->fetchColumn();
-        $total_paid_on_invoice = (float)$db->query("SELECT paid_amount FROM customer_invoices WHERE id = $invoice_id")->fetchColumn();
-        
-        $new_invoice_status = 'pending';
-        if ($total_paid_on_invoice >= $current_invoice_total - 0.01) { // Use a small tolerance for float comparison
-            $new_invoice_status = 'paid';
-        } elseif ($total_paid_on_invoice > 0) {
-            $new_invoice_status = 'partially_paid';
-        }
-        $db->prepare("UPDATE customer_invoices SET status = ? WHERE id = ?")->execute([$new_invoice_status, $invoice_id]);
+        // Recompute from the payments table. The old code added the payment
+        // on top of an invoice already created with paid_amount = the order
+        // paid amount, double-counting it, and never set remaining_amount.
+        yaman_recompute_order_payment_state($db, (int)$order_id, true);
     }
     
     // --- 11. ACCOUNTING ENTRIES ---
@@ -585,7 +578,7 @@ try {
         . 'إجمالي المبلغ: ' . number_format($final_amount, 2) . ' ' . $currency_symbol . "\n";
     if ($final_data['paid_amount'] > 0) {
         $wa_message .= 'المبلغ المدفوع: ' . number_format($final_data['paid_amount'], 2) . ' ' . $currency_symbol . "\n";
-        $remaining = max(0, $final_amount - $final_data['paid_amount']);
+        $remaining = round($final_amount - $final_data['paid_amount'], 2); // negative = credit owed to customer
         if ($remaining > 0) {
             $wa_message .= 'المبلغ المتبقي: ' . number_format($remaining, 2) . ' ' . $currency_symbol . "\n";
         }

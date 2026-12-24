@@ -8,6 +8,7 @@ if (!isset($_SESSION['user_id'])) {
 
 require_once '../../config/database.php';
 require_once 'order_hooks.php';
+require_once '../../includes/order_payment_state.php';
 
 // This file processes order actions (add, update, delete)
 $action = $_POST['action'] ?? '';
@@ -76,9 +77,15 @@ try {
             $order_id
         ]);
         
-        // Update invoice status based on order status
-        update_invoice_for_order_status($order_id, $status);
-        
+        // Total may have changed: sync invoice total, recompute paid state.
+        // (Cancelled orders are skipped by the helper; the hook below only
+        // mirrors an explicit cancellation onto the invoice.)
+        if ($status === 'cancelled') {
+            update_invoice_for_order_status($order_id, $status);
+        } else {
+            yaman_recompute_order_payment_state($db, $order_id, true);
+        }
+
         $success_message = 'تم تحديث الطلب بنجاح';
         
     } elseif ($action === 'delete' && $order_id > 0) {

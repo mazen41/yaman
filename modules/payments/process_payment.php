@@ -66,26 +66,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         ");
         $stmt->execute([$invoice_id, $invoice_id]);
         
-        // Update remaining_amount
-        $stmt = $db->prepare("
-            UPDATE customer_invoices 
-            SET remaining_amount = GREATEST(0, total_amount - paid_amount)
-            WHERE id = ?
-        ");
-        $stmt->execute([$invoice_id]);
-        
-        // Update status
-        $stmt = $db->prepare("
-            UPDATE customer_invoices 
-            SET status = CASE 
-                WHEN paid_amount >= total_amount THEN 'paid'
-                WHEN paid_amount > 0 THEN 'partially_paid'
-                ELSE 'unpaid'
-            END
-            WHERE id = ?
-        ");
-        $stmt->execute([$invoice_id]);
-        
+        // Remaining may go negative (credit owed to the customer): no clamp.
+        // If the invoice belongs to an order, the shared recompute (order
+        // final_amount - all payments) wins; otherwise derive from this
+        // invoice's own total.
+        require_once '../../includes/order_payment_state.php';
+        yaman_recompute_invoice_payment_state($db, $invoice_id, true);
+
         $db->commit();
         
         $_SESSION['success_message'] = 'تم إضافة الدفعة بنجاح';
