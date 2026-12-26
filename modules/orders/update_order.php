@@ -2,6 +2,7 @@
 session_start();
 require_once '../../config/database.php';
 require_once '../../includes/order_payment_state.php';
+require_once '../../includes/order_accounting.php';
 header('Content-Type: application/json; charset=utf-8');
 
 if (!isset($_SESSION['user_id'])) {
@@ -103,11 +104,20 @@ try {
     $shipping_cost = floatval($_POST['shipping_cost'] ?? 0);
     $final_amount = $subtotal - $damaged_discount - $additional_discount + $tax_amount + $shipping_cost;
 
-    $stmt = $db->prepare("UPDATE customer_orders SET subtotal = ?, discount_amount = ?, additional_discount = ?, tax_amount = ?, shipping_cost = ?, final_amount = ?, total_amount = ?, notes = ?, updated_at = NOW() WHERE id = ?");
-    $stmt->execute([$subtotal, $damaged_discount, $additional_discount, $tax_amount, $shipping_cost, $final_amount, $final_amount, $_POST['notes'] ?? '', $order_id]);
+    // NOTE: damaged_discount is still stored in discount_amount (no
+    // order_damaged_items rows on this path), so the helper books it as
+    // sales discount, not damaged expense. subtotal_amount is written too
+    // (it was previously left stale) so the accounting sync reads the new
+    // subtotal instead of plugging the delta into discount.
+    $stmt = $db->prepare("UPDATE customer_orders SET subtotal = ?, subtotal_amount = ?, discount_amount = ?, additional_discount = ?, tax_amount = ?, shipping_cost = ?, final_amount = ?, total_amount = ?, notes = ?, updated_at = NOW() WHERE id = ?");
+    $stmt->execute([$subtotal, $subtotal, $damaged_discount, $additional_discount, $tax_amount, $shipping_cost, $final_amount, $final_amount, $_POST['notes'] ?? '', $order_id]);
 
     // Total changed: sync the invoice total and recompute paid/remaining/status.
     yaman_recompute_order_payment_state($db, $order_id, true);
+
+    // Sync sale entry / payment entries / credit liability in the same
+    // transaction. Failure propagates to the catch below: rollback + JSON error.
+    yaman_sync_order_accounting($db, $order_id, (int)$_SESSION['user_id']);
 
     $db->commit();
     echo json_encode([

@@ -30,6 +30,7 @@ if (!isset($_SESSION['user_id'])) {
 require_once '../../config/database.php';
 require_once '../../includes/accounting_functions.php';
 require_once '../../includes/order_payment_state.php';
+require_once '../../includes/order_accounting.php';
 
 $page_title = 'إضافة دفعة جديدة';
 $error_message = '';
@@ -359,72 +360,83 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             
             // ===================================================================
             // START: ACCOUNTING LOGIC FOR NEW PAYMENT
+            // No inner swallow: any accounting failure rolls the whole
+            // payment back via the outer catch and is shown to the user.
             // ===================================================================
-            try {
-                // Get the relevant account IDs from settings
-                $ar_account_id = get_accounting_setting($db, 'default_accounts_receivable_id'); // Accounts Receivable (Customer Debt)
-                $cash_account_id = get_accounting_setting($db, 'default_cash_account_id'); // Default Cash Account
-                $customer_deposit_liability_id = get_accounting_setting($db, 'default_customer_deposit_liability_id'); // New: Liability for customer card balances
-                
-                $receiving_account_id = null; // This will be the account that RECEIVES the money (or reduces liability)
+            // Get the relevant account IDs from settings
+            $ar_account_id = get_accounting_setting($db, 'default_accounts_receivable_id'); // Accounts Receivable (Customer Debt)
+            $cash_account_id = get_accounting_setting($db, 'default_cash_account_id'); // Default Cash Account
+            $customer_deposit_liability_id = get_accounting_setting($db, 'default_customer_deposit_liability_id'); // New: Liability for customer card balances
+            
+            $receiving_account_id = null; // This will be the account that RECEIVES the money (or reduces liability)
 
-                // Determine the receiving account based on payment method
-                if ($payment_method === 'transfer' && !empty($bank_account_id)) {
-                    $bank_stmt = $db->prepare("SELECT account_id FROM bank_accounts WHERE id = ?");
-                    $bank_stmt->execute([$bank_account_id]);
-                    $receiving_account_id = $bank_stmt->fetchColumn();
-                } elseif ($payment_method === 'cash') {
-                    $receiving_account_id = $cash_account_id;
-                } elseif ($payment_method === 'customer_card') {
-                    // If customer card, the money is 'received' from the liability account (Customer Deposit)
-                    $receiving_account_id = $customer_deposit_liability_id;
-                }
-
-                if (empty($receiving_account_id) || empty($ar_account_id)) {
-                    throw new Exception("إعدادات الحسابات المحاسبية (AR أو حساب الاستلام) مفقودة. لن يتم إنشاء قيد محاسبي.");
-                }
-
-                $cust_stmt = $db->prepare("SELECT name FROM customers WHERE id = ?");
-                $cust_stmt->execute([$payment_customer_id]);
-                $customer_name = $cust_stmt->fetchColumn();
-
-                $description = "تحصيل دفعة من العميل " . ($customer_name ?: "#$payment_customer_id") . " (رقم الدفعة: $payment_number)";
-
-                $entry_items = [];
-
-                if ($payment_method === 'customer_card') {
-                    // Debit: Customer Deposit Liability (reduces liability)
-                    // Credit: Accounts Receivable (reduces customer debt)
-                    $entry_items = [
-                        ['account_id' => $receiving_account_id, 'type' => 'debit', 'amount' => $amount], // Debit Liability
-                        ['account_id' => $ar_account_id, 'type' => 'credit', 'amount' => $amount],      // Credit AR
-                    ];
-                } else {
-                    // Existing accounting for Cash/Transfer payments
-                    // Debit: Cash/Bank (money came in)
-                    // Credit: Accounts Receivable (customer debt decreased)
-                    $entry_items = [
-                        ['account_id' => $receiving_account_id, 'type' => 'debit', 'amount' => $amount],
-                        ['account_id' => $ar_account_id, 'type' => 'credit', 'amount' => $amount],
-                    ];
-                }
-
-                create_journal_entry(
-                    $db,
-                    $payment_date,
-                    $description,
-                    $entry_items,
-                    'payments',
-                    $new_payment_id,
-                    $_SESSION['user_id']
-                );
-
-            } catch (Exception $acc_e) {
-                error_log("Accounting entry failed for Payment ID $new_payment_id: " . $acc_e->getMessage());
+            // Determine the receiving account based on payment method
+            if ($payment_method === 'transfer' && !empty($bank_account_id)) {
+                $bank_stmt = $db->prepare("SELECT account_id FROM bank_accounts WHERE id = ?");
+                $bank_stmt->execute([$bank_account_id]);
+                $receiving_account_id = $bank_stmt->fetchColumn();
+            } elseif ($payment_method === 'cash') {
+                $receiving_account_id = $cash_account_id;
+            } elseif ($payment_method === 'customer_card') {
+                // If customer card, the money is 'received' from the liability account (Customer Deposit)
+                $receiving_account_id = $customer_deposit_liability_id;
             }
+
+            if (empty($receiving_account_id) || empty($ar_account_id)) {
+                throw new Exception("إعدادات الحسابات المحاسبية (AR أو حساب الاستلام) مفقودة. لن يتم إنشاء قيد محاسبي.");
+            }
+
+            $cust_stmt = $db->prepare("SELECT name FROM customers WHERE id = ?");
+            $cust_stmt->execute([$payment_customer_id]);
+            $customer_name = $cust_stmt->fetchColumn();
+
+            $description = "تحصيل دفعة من العميل " . ($customer_name ?: "#$payment_customer_id") . " (رقم الدفعة: $payment_number)";
+
+            $entry_items = [];
+
+            if ($payment_method === 'customer_card') {
+                // Debit: Customer Deposit Liability (reduces liability)
+                // Credit: Accounts Receivable (reduces customer debt)
+                $entry_items = [
+                    ['account_id' => $receiving_account_id, 'type' => 'debit', 'amount' => $amount], // Debit Liability
+                    ['account_id' => $ar_account_id, 'type' => 'credit', 'amount' => $amount],      // Credit AR
+                ];
+            } else {
+                // Existing accounting for Cash/Transfer payments
+                // Debit: Cash/Bank (money came in)
+                // Credit: Accounts Receivable (customer debt decreased)
+                $entry_items = [
+                    ['account_id' => $receiving_account_id, 'type' => 'debit', 'amount' => $amount],
+                    ['account_id' => $ar_account_id, 'type' => 'credit', 'amount' => $amount],
+                ];
+            }
+
+            create_journal_entry(
+                $db,
+                $payment_date,
+                $description,
+                $entry_items,
+                'payments',
+                $new_payment_id,
+                $_SESSION['user_id']
+            );
             // ===================================================================
             // END: ACCOUNTING LOGIC
             // ===================================================================
+
+            // Heal any missing collection entries for this order (the entry
+            // just created above is skipped by ensure, so no double entry),
+            // then reclass any overpayment excess to the customer credit
+            // liability (2200) immediately.
+            if ($payment_invoice_id > 0) {
+                $order_stmt = $db->prepare("SELECT order_id FROM customer_invoices WHERE id = ?");
+                $order_stmt->execute([$payment_invoice_id]);
+                $payment_order_id = (int)($order_stmt->fetchColumn() ?: 0);
+                if ($payment_order_id > 0) {
+                    yaman_ensure_order_payment_entries($db, $payment_order_id, (int)$_SESSION['user_id']);
+                    yaman_sync_order_credit_liability($db, $payment_order_id, (int)$_SESSION['user_id']);
+                }
+            }
 
             $db->commit();
             

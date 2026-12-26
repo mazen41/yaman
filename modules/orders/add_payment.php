@@ -7,6 +7,7 @@ if (!isset($_SESSION['user_id'])) {
 
 require_once '../../config/database.php';
 require_once '../../includes/order_payment_state.php';
+require_once '../../includes/order_accounting.php';
 
 $page_title = 'إضافة دفعة للطلب';
 $error_message = '';
@@ -56,11 +57,17 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
             // allowed: remaining goes negative as customer credit.
             yaman_recompute_order_payment_state($db, $order_id);
 
+            // Overpayment excess -> customer credit liability (2200)
+            // immediately. Legacy order_payments rows still have no
+            // collection journal entry (pre-existing); only the credit
+            // liability is synced here. Failure rolls the payment back.
+            yaman_sync_order_credit_liability($db, $order_id, (int)$_SESSION['user_id']);
+
             $db->commit();
             $success_message = 'تم إضافة الدفعة بنجاح';
-        } catch (PDOException $e) {
-            $db->rollBack();
-            $error_message = 'حدث خطأ: ' . $e->getMessage();
+        } catch (Exception $e) {
+            if ($db->inTransaction()) $db->rollBack();
+            $error_message = 'حدث خطأ وتم التراجع عن إضافة الدفعة: ' . $e->getMessage();
         }
     } else {
         $error_message = 'يرجى ملء جميع الحقول المطلوبة';

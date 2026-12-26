@@ -20,6 +20,7 @@ if (!isset($_SESSION['user_id']) || !isset($_POST['approval_id'])) {
 require_once '../../../config/database.php';
 require_once '../../../includes/check_permissions.php';
 require_once '../../../includes/accounting_functions.php';
+require_once '../../../includes/order_accounting.php';
 require_once '../../../includes/auto_generate_helpers.php'; // Ensure this is included for generateOrderNumber and createInvoiceForOrder
 require_once '../../../includes/order_payment_state.php';
 
@@ -458,61 +459,15 @@ try {
     }
     
     // --- 11. ACCOUNTING ENTRIES ---
-    $ar_account_id = get_accounting_setting($db, 'default_accounts_receivable_id');
-    $sales_account_id = get_accounting_setting($db, 'default_sales_revenue_id');
-    $shipping_account_id = get_accounting_setting($db, 'default_shipping_revenue_id');
-    $discount_account_id = get_accounting_setting($db, 'default_sales_discount_id');
-    $cash_account_id = get_accounting_setting($db, 'default_cash_account_id');
-    $customer_deposit_liability_id = get_accounting_setting($db, 'default_customer_deposit_liability_id'); // NEW
+    // Accounting sync: sale entry + initial-payment collection entry (the
+    // customer_payments row was inserted in section 10) + credit liability
+    // if paid above final. Replaces the manual sale/collection journal
+    // construction; the helper resolves accounts (incl. bank chart account
+    // and customer-card deposit liability), posts balanced entries, and
+    // throws on failure. The throw propagates to the outer catch, which
+    // rolls back the whole approval transaction; it is never swallowed.
+    yaman_sync_order_accounting($db, (int)$order_id, (int)$user_id);
 
-    if ($ar_account_id && $sales_account_id) {
-        // Journal entry for the order itself (Revenue, AR, Discounts, Shipping)
-        $order_entry_items = [
-            ['account_id' => $ar_account_id, 'type' => 'debit', 'amount' => $final_amount], 
-            ['account_id' => $sales_account_id, 'type' => 'credit', 'amount' => $subtotal_amount]
-        ];
-        if ($total_discount_amount > 0 && $discount_account_id) { $order_entry_items[] = ['account_id' => $discount_account_id, 'type' => 'debit', 'amount' => $total_discount_amount]; }
-        if ($final_data['shipping_cost'] > 0 && $shipping_account_id) { $order_entry_items[] = ['account_id' => $shipping_account_id, 'type' => 'credit', 'amount' => $final_data['shipping_cost']]; }
-        
-        create_journal_entry($db, date('Y-m-d'), "إيراد الطلب رقم " . $order_number, $order_entry_items, 'orders', $order_id, $user_id);
-        
-        // Journal entry for the initial payment, if any
-        if ($final_data['paid_amount'] > 0 && isset($payment_id)) {
-            $payment_receiving_account_id = null;
-            if ($final_data['payment_method'] === 'transfer' && !empty($final_data['bank_account_id'])) {
-                $bank_stmt = $db->prepare("SELECT account_id FROM bank_accounts WHERE id = ?");
-                $bank_stmt->execute([$final_data['bank_account_id']]);
-                $payment_receiving_account_id = $bank_stmt->fetchColumn();
-            } elseif ($final_data['payment_method'] === 'cash') {
-                $payment_receiving_account_id = $cash_account_id;
-            } elseif ($final_data['payment_method'] === 'customer_card') {
-                $payment_receiving_account_id = $customer_deposit_liability_id;
-            }
-
-            if (!empty($payment_receiving_account_id)) {
-                $payment_entry_items = [];
-                if ($final_data['payment_method'] === 'customer_card') {
-                    // Debit: Customer Deposit Liability (reduces liability)
-                    // Credit: Accounts Receivable (reduces customer debt)
-                    $payment_entry_items = [
-                        ['account_id' => $payment_receiving_account_id, 'type' => 'debit', 'amount' => $final_data['paid_amount']], // Debit Liability
-                        ['account_id' => $ar_account_id, 'type' => 'credit', 'amount' => $final_data['paid_amount']],      // Credit AR
-                    ];
-                } else {
-                    // Debit: Cash/Bank (money came in)
-                    // Credit: Accounts Receivable (customer debt decreased)
-                    $payment_entry_items = [
-                        ['account_id' => $payment_receiving_account_id, 'type' => 'debit', 'amount' => $final_data['paid_amount']],
-                        ['account_id' => $ar_account_id, 'type' => 'credit', 'amount' => $final_data['paid_amount']],
-                    ];
-                }
-                create_journal_entry($db, date('Y-m-d'), "تحصيل دفعة للطلب رقم " . $order_number . " (بطريقة " . $final_data['payment_method'] . ")", $payment_entry_items, 'payments', $payment_id, $user_id);
-            } else {
-                error_log("Accounting entry for payment failed: Payment receiving account not found for method " . $final_data['payment_method']);
-            }
-        }
-    }
-    
     // --- 12. UPDATE APPROVAL & HISTORY ---
     $db->prepare("UPDATE order_approvals SET status = 'approved', approved_by = ?, approved_at = NOW(), final_order_id = ?, notes = ?, admin_notes = ?, shipping_cost = ?, expected_delivery_date = ?, coupon_code = ?, paid_amount = ?, automatic_discount_percentage = ?, automatic_discount_amount = ?, coupon_discount_amount = ?, payment_proof_path = ? WHERE id = ?")->execute([
         $user_id, 

@@ -9,6 +9,7 @@ if (!isset($_SESSION['user_id'])) {
 require_once '../../config/database.php';
 require_once '../../includes/check_permissions.php';
 require_once '../../includes/accounting_functions.php';
+require_once '../../includes/order_accounting.php';
 
 // Check add permission
 if (!hasPermission($_SESSION['user_id'], 'orders', 'add')) {
@@ -478,7 +479,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
             // ===================================================================
             
             $generated_invoice_number = null; 
-            $final_order_number_for_accounting = $temporary_unique_order_number; // Default for accounting if invoice generation fails
+            $final_order_number_for_accounting = $final_order_number; // was undefined $temporary_unique_order_number
 
             // ===================================================================
             // Auto Invoice AND Derive Order Number (MODIFIED LOGIC)
@@ -503,53 +504,14 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
             // ===================================================================
 
             // ===================================================================
-            // START: NEW ACCOUNTING LOGIC (ADDED SAFELY)
+            // Accounting sync: sale entry (+ payment entries / credit liability
+            // if any exist). No damaged UI on create — damaged rows can only be
+            // added later via edit — but the helper posts the damaged-expense
+            // line if damaged rows are ever present for this order.
+            // A failure propagates to the outer catch and rolls the whole
+            // order creation back; it is never swallowed.
             // ===================================================================
-            try {
-                // Get account IDs from settings
-                $ar_account_id       = get_accounting_setting($db, 'default_accounts_receivable_id');
-                $sales_account_id    = get_accounting_setting($db, 'default_sales_revenue_id');
-                $shipping_account_id = get_accounting_setting($db, 'default_shipping_revenue_id');
-                $discount_account_id = get_accounting_setting($db, 'default_sales_discount_id');
-
-                // Use the *final* generated order_number (numeric suffix) for the description
-                $description = "إيراد الطلب رقم " . $final_order_number_for_accounting . " للعميل " . $customer['name'];
-                
-                // This logic correctly balances the entry:
-                // Debits (What we are owed + expenses) = Credits (What we earned)
-                // (Amount Owed by Customer) + (Discount Given) = (Sales Revenue) + (Shipping Revenue)
-                // ($final_amount) + ($total_discount_amount) = ($subtotal_amount) + ($shipping_cost)
-                $entry_items = [
-                    // --- DEBITS ---
-                    // The customer now owes us the final amount.
-                    ['account_id' => $ar_account_id, 'type' => 'debit', 'amount' => $final_amount],
-                    // The discount is an expense for us.
-                    ['account_id' => $discount_account_id, 'type' => 'debit', 'amount' => $total_discount_amount],
-                    
-                    // --- CREDITS ---
-                    // We earned revenue from the products.
-                    ['account_id' => $sales_account_id, 'type' => 'credit', 'amount' => $subtotal_amount],
-                    // We earned revenue from the shipping charge.
-                    ['account_id' => $shipping_account_id, 'type' => 'credit', 'amount' => $shipping_cost],
-                ];
-
-                create_journal_entry(
-                    $db,
-                    date('Y-m-d'), // Use today's date for the entry
-                    $description,
-                    $entry_items,
-                    'orders',      // Source Module
-                    $order_id,     // Source ID
-                    $_SESSION['user_id']
-                );
-
-            } catch (Exception $acc_e) {
-                // If accounting fails, log the error but DO NOT stop the order from being created.
-                error_log("Accounting entry failed for Order ID $order_id: " . $acc_e->getMessage());
-            }
-            // ===================================================================
-            // END: NEW ACCOUNTING LOGIC
-            // ===================================================================
+            yaman_sync_order_accounting($db, (int)$order_id, (int)$_SESSION['user_id']);
 
             $db->commit();
             $success_message = 'تم إنشاء الطلب بنجاح';

@@ -29,6 +29,7 @@ require_once '../../config/database.php';
 require_once '../../includes/check_permissions.php';
 require_once '../../includes/accounting_functions.php';
 require_once '../../includes/order_payment_state.php';
+require_once '../../includes/order_accounting.php';
 
 // Only users with payments_edit can edit
 if (!hasPermission($_SESSION['user_id'], 'payments', 'edit')) {
@@ -55,7 +56,7 @@ try {
     // Load existing payment data
     // We need to fetch the associated order's status to ensure it's not changed
     $stmt = $db->prepare("
-        SELECT cp.*, co.status AS order_status
+        SELECT cp.*, co.status AS order_status, co.id AS order_id
         FROM customer_payments cp
         LEFT JOIN customer_invoices inv ON cp.invoice_id = inv.id
         LEFT JOIN customer_orders co ON inv.order_id = co.id
@@ -67,6 +68,13 @@ try {
     if (!$payment) {
         $_SESSION['error_message'] = 'الدفعة غير موجودة';
         header('Location: index.php'); // Redirect if payment not found
+        exit();
+    }
+
+    // Negative rows are customer-credit settlements, not editable payments.
+    if ((float)($payment['amount'] ?? 0) < 0) {
+        $_SESSION['error_message'] = 'هذه دفعة تسوية رصيد مستحق للعميل (مبلغ سالب) ولا يمكن تعديلها من هنا. احذف المصروف المرتبط بها من صفحة المصروفات وسيتم عكس التسوية.';
+        header('Location: index.php');
         exit();
     }
 
@@ -196,49 +204,52 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && empty($error_message)) {
                 yaman_recompute_invoice_payment_state($db, (int)$invoice_id);
             }
 
-            // 5) Recreate accounting entries
-            $accounting_succeeded = true;
-            try {
-                // Delete the old journal entry
-                delete_journal_entry_by_source($db, 'payments', $payment_id);
+            // 5) Recreate accounting entries. No inner swallow: failure
+            // rolls the whole payment edit back via the outer catch.
+            // Delete the old journal entry
+            delete_journal_entry_by_source($db, 'payments', $payment_id);
 
-                // Determine correct accounts for the new entry
-                $ar_account_id = get_accounting_setting($db, 'default_accounts_receivable_id');
-                $cash_account_id = get_accounting_setting($db, 'default_cash_account_id');
-                $receiving_account_id = null; 
+            // Determine correct accounts for the new entry
+            $ar_account_id = get_accounting_setting($db, 'default_accounts_receivable_id');
+            $cash_account_id = get_accounting_setting($db, 'default_cash_account_id');
+            $receiving_account_id = null; 
 
-                if ($new_method === 'transfer' && !empty($new_bank_account_id)) {
-                    $bank_stmt_coa = $db->prepare("SELECT account_id FROM bank_accounts WHERE id = ?");
-                    $bank_stmt_coa->execute([$new_bank_account_id]);
-                    $receiving_account_id = $bank_stmt_coa->fetchColumn();
-                } else {
-                    $receiving_account_id = $cash_account_id;
-                }
-                
-                if (!$ar_account_id || empty($receiving_account_id)) {
-                    throw new Exception("إعدادات المحاسبة غير مكتملة أو فشل في تحديد الحساب المستلم.");
-                }
+            if ($new_method === 'transfer' && !empty($new_bank_account_id)) {
+                $bank_stmt_coa = $db->prepare("SELECT account_id FROM bank_accounts WHERE id = ?");
+                $bank_stmt_coa->execute([$new_bank_account_id]);
+                $receiving_account_id = $bank_stmt_coa->fetchColumn();
+            } else {
+                $receiving_account_id = $cash_account_id;
+            }
+            
+            if (!$ar_account_id || empty($receiving_account_id)) {
+                throw new Exception("إعدادات المحاسبة غير مكتملة أو فشل في تحديد الحساب المستلم.");
+            }
 
-                $cust_stmt_desc = $db->prepare("SELECT name FROM customers WHERE id = ?");
-                $cust_stmt_desc->execute([$customer_id]);
-                $customer_name_desc = $cust_stmt_desc->fetchColumn();
+            $cust_stmt_desc = $db->prepare("SELECT name FROM customers WHERE id = ?");
+            $cust_stmt_desc->execute([$customer_id]);
+            $customer_name_desc = $cust_stmt_desc->fetchColumn();
 
-                $description = "تعديل دفعة للعميل " . ($customer_name_desc ?: "#".$customer_id);
+            $description = "تعديل دفعة للعميل " . ($customer_name_desc ?: "#".$customer_id);
 
-                $entry_items = [
-                    ['account_id' => (int)$receiving_account_id, 'type' => 'debit', 'amount' => $new_amount], 
-                    ['account_id' => (int)$ar_account_id, 'type' => 'credit', 'amount' => $new_amount],
-                ];
+            $entry_items = [
+                ['account_id' => (int)$receiving_account_id, 'type' => 'debit', 'amount' => $new_amount], 
+                ['account_id' => (int)$ar_account_id, 'type' => 'credit', 'amount' => $new_amount],
+            ];
 
-                create_journal_entry($db, $new_payment_date, $description, $entry_items, 'payments', $payment_id, $_SESSION['user_id']);
+            create_journal_entry($db, $new_payment_date, $description, $entry_items, 'payments', $payment_id, $_SESSION['user_id']);
 
-            } catch (Exception $acc_e) {
-                error_log("Accounting update failed for Payment ID $payment_id: " . $acc_e->getMessage());
-                $accounting_succeeded = false;
+            // Heal missing collection entries for the order (the recreated
+            // entry above is skipped by ensure) and re-sync the customer
+            // credit liability (2200) for the new amount.
+            $payment_order_id = (int)($payment['order_id'] ?? 0);
+            if ($payment_order_id > 0) {
+                yaman_ensure_order_payment_entries($db, $payment_order_id, (int)$_SESSION['user_id']);
+                yaman_sync_order_credit_liability($db, $payment_order_id, (int)$_SESSION['user_id']);
             }
 
             $db->commit();
-            $_SESSION['success_message'] = 'تم تحديث الدفعة ومبلغ الطلب المدفوع بنجاح' . ($accounting_succeeded ? '' : ' - تحذير: فشل إنشاء القيد المحاسبي.');
+            $_SESSION['success_message'] = 'تم تحديث الدفعة ومبلغ الطلب المدفوع بنجاح';
 
             header("Location: view.php?id=$payment_id&success=updated");
             exit();

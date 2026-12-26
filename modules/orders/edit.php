@@ -27,6 +27,7 @@ require_once '../../config/database.php';
 require_once '../../includes/check_permissions.php';
 require_once '../../includes/accounting_functions.php';
 require_once '../../includes/order_payment_state.php';
+require_once '../../includes/order_accounting.php';
 
 header("Cache-Control: no-cache, must-revalidate");
 header("Pragma: no-cache");
@@ -356,26 +357,15 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && !empty($order)) {
                 }
             }
 
-            // --- 8. Accounting (delete & recreate) ---
-            if (!$preserve_financial_values) {
-                try {
-                    delete_journal_entry_by_source($db, 'orders', $order_id);
-                    $ar_account_id       = get_accounting_setting($db, 'default_accounts_receivable_id');
-                    $sales_account_id    = get_accounting_setting($db, 'default_sales_revenue_id');
-                    $shipping_account_id = get_accounting_setting($db, 'default_shipping_revenue_id');
-                    $discount_account_id = get_accounting_setting($db, 'default_sales_discount_id');
-                    $description         = "تعديل إيراد الطلب رقم " . $order['order_number'];
-                    $entry_items = [
-                        ['account_id' => $ar_account_id,       'type' => 'debit',  'amount' => $final_amount],
-                        ['account_id' => $discount_account_id, 'type' => 'debit',  'amount' => $total_discount_for_journal],
-                        ['account_id' => $sales_account_id,    'type' => 'credit', 'amount' => $subtotal_amount],
-                        ['account_id' => $shipping_account_id, 'type' => 'credit', 'amount' => $shipping_cost],
-                    ];
-                    create_journal_entry($db, date('Y-m-d'), $description, $entry_items, 'orders', $order_id, $_SESSION['user_id']);
-                } catch (Exception $acc_e) {
-                    error_log("Accounting update failed for Order ID $order_id: " . $acc_e->getMessage());
-                }
-            }
+            // --- 8. Accounting sync (never delete; adjustment entries only) ---
+            // Runs on EVERY successful save, including the preserve path, so a
+            // sale entry destroyed by the old delete+recreate bug heals here.
+            // Order matters: order row (step 2), items (step 4) and damaged
+            // rows (step 5) are already written, so the helper reads the new
+            // totals and the new damaged total. A failure here propagates to
+            // the outer catch, rolls the whole save back, and is shown to the
+            // user — never swallowed.
+            yaman_sync_order_accounting($db, $order_id, (int)$_SESSION['user_id']);
 
             // --- 9. Change Logging ---
             $change_descriptions = [];
@@ -477,9 +467,9 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && !empty($order)) {
             header('Location: view.php?id=' . $order_id);
             exit();
 
-        } catch (PDOException $e) {
-            $db->rollBack();
-            $error_message = 'حدث خطأ أثناء تحديث الطلب: ' . $e->getMessage();
+        } catch (Exception $e) {
+            if ($db->inTransaction()) $db->rollBack();
+            $error_message = 'حدث خطأ أثناء تحديث الطلب وتم التراجع عن الحفظ بالكامل: ' . $e->getMessage();
         }
     }
 }

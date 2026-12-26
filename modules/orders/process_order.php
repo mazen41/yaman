@@ -9,6 +9,7 @@ if (!isset($_SESSION['user_id'])) {
 require_once '../../config/database.php';
 require_once 'order_hooks.php';
 require_once '../../includes/order_payment_state.php';
+require_once '../../includes/order_accounting.php';
 
 // This file processes order actions (add, update, delete)
 $action = $_POST['action'] ?? '';
@@ -19,6 +20,9 @@ $success_message = '';
 $error_message = '';
 
 try {
+    if (in_array($action, ['add', 'update', 'delete'], true)) {
+        $db->beginTransaction();
+    }
     if ($action === 'add') {
         // Process new order
         $customer_id = isset($_POST['customer_id']) ? intval($_POST['customer_id']) : 0;
@@ -33,12 +37,12 @@ try {
         
         // Insert order
         $stmt = $db->prepare("INSERT INTO customer_orders 
-                             (customer_id, order_number, status, total_amount, shipping_cost, final_amount, 
+                             (customer_id, order_number, status, subtotal_amount, total_amount, shipping_cost, final_amount, 
                               payment_method, shipping_method, expected_delivery_date, created_at, updated_at) 
-                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())");
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())");
         
         $stmt->execute([
-            $customer_id, $order_number, $status, $total_amount, $shipping_cost, $final_amount,
+            $customer_id, $order_number, $status, $total_amount, $total_amount, $shipping_cost, $final_amount,
             $payment_method, $shipping_method, $expected_delivery_date
         ]);
         
@@ -51,6 +55,9 @@ try {
         
         // Create invoice for the order
         $invoice_id = create_invoice_for_order($order_id, $order_data);
+
+        // Post the sale entry (this path previously created no journal).
+        yaman_sync_order_accounting($db, (int)$order_id, (int)$_SESSION['user_id']);
         
         $success_message = 'تم إضافة الطلب بنجاح';
         
@@ -66,13 +73,13 @@ try {
         
         // Update order
         $stmt = $db->prepare("UPDATE customer_orders SET 
-                             status = ?, total_amount = ?, shipping_cost = ?, final_amount = ?,
+                             status = ?, subtotal_amount = ?, total_amount = ?, shipping_cost = ?, final_amount = ?,
                              payment_method = ?, shipping_method = ?, expected_delivery_date = ?,
                              updated_at = NOW() 
                              WHERE id = ?");
         
         $stmt->execute([
-            $status, $total_amount, $shipping_cost, $final_amount,
+            $status, $total_amount, $total_amount, $shipping_cost, $final_amount,
             $payment_method, $shipping_method, $expected_delivery_date,
             $order_id
         ]);
@@ -86,6 +93,10 @@ try {
             yaman_recompute_order_payment_state($db, $order_id, true);
         }
 
+        // Sync accounting in the same transaction (cancelled orders: sale
+        // entry synced as-is, credit owed treated as 0 by the helper).
+        yaman_sync_order_accounting($db, $order_id, (int)$_SESSION['user_id']);
+
         $success_message = 'تم تحديث الطلب بنجاح';
         
     } elseif ($action === 'delete' && $order_id > 0) {
@@ -95,16 +106,27 @@ try {
         
         // Update invoice status
         update_invoice_for_order_status($order_id, 'cancelled');
+
+        // Cancelled: sale entry synced as-is (no reversal), credit liability
+        // re-synced with owed = 0 by the helper.
+        yaman_sync_order_accounting($db, $order_id, (int)$_SESSION['user_id']);
         
         $success_message = 'تم إلغاء الطلب بنجاح';
     }
     
+    if ($db->inTransaction()) {
+        $db->commit();
+    }
+
     // Redirect with success message
     header("Location: $redirect_url?success=" . urlencode($success_message));
     exit();
     
-} catch (PDOException $e) {
-    $error_message = 'حدث خطأ أثناء معالجة الطلب: ' . $e->getMessage();
+} catch (Exception $e) {
+    if (isset($db) && $db->inTransaction()) {
+        $db->rollBack();
+    }
+    $error_message = 'حدث خطأ أثناء معالجة الطلب وتم التراجع عن العملية: ' . $e->getMessage();
     header("Location: $redirect_url?error=" . urlencode($error_message));
     exit();
 }
