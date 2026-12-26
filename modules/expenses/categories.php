@@ -7,6 +7,20 @@ if (!isset($_SESSION['user_id'])) {
 }
 
 require_once '../../config/database.php';
+require_once '../../includes/order_accounting.php';
+
+// Stable customer-refund flag column + seeding. Core ensure probes name/code;
+// this schema uses category_name/category_code, so replicate its rule here.
+yaman_ensure_expense_settlement_columns($db);
+(function () use ($db) {
+    $cols = yaman_oa_columns($db, 'expense_categories');
+    $conds = [];
+    if (in_array('category_code', $cols, true)) $conds[] = "category_code IN ('DAMAGED', 'REFUND')";
+    if (in_array('code', $cols, true)) $conds[] = "code IN ('DAMAGED', 'REFUND')";
+    if (in_array('category_name', $cols, true)) $conds[] = "category_name LIKE '%تالف%'";
+    if (in_array('name', $cols, true)) $conds[] = "name LIKE '%تالف%'";
+    if ($conds) $db->exec("UPDATE expense_categories SET is_customer_refund = 1 WHERE " . implode(' OR ', $conds));
+})();
 
 $page_title = 'إدارة فئات المصروفات';
 
@@ -29,16 +43,17 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
         $description = trim($_POST['description'] ?? '');
         $icon = trim($_POST['icon'] ?? 'fa-folder');
         $color = trim($_POST['color'] ?? '#6c757d');
+        $is_customer_refund = !empty($_POST['is_customer_refund']) ? 1 : 0;
         
         if (isset($_POST['id']) && !empty($_POST['id'])) {
             // Update
-            $stmt = $db->prepare("UPDATE expense_categories SET category_name = ?, category_code = ?, description = ?, icon = ?, color = ? WHERE id = ?");
-            $stmt->execute([$category_name, $category_code, $description, $icon, $color, $_POST['id']]);
+            $stmt = $db->prepare("UPDATE expense_categories SET category_name = ?, category_code = ?, description = ?, icon = ?, color = ?, is_customer_refund = ? WHERE id = ?");
+            $stmt->execute([$category_name, $category_code, $description, $icon, $color, $is_customer_refund, $_POST['id']]);
             $success_message = 'تم تحديث الفئة بنجاح';
         } else {
             // Insert
-            $stmt = $db->prepare("INSERT INTO expense_categories (category_name, category_code, description, icon, color, created_by) VALUES (?, ?, ?, ?, ?, ?)");
-            $stmt->execute([$category_name, $category_code, $description, $icon, $color, $_SESSION['user_id']]);
+            $stmt = $db->prepare("INSERT INTO expense_categories (category_name, category_code, description, icon, color, is_customer_refund, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)");
+            $stmt->execute([$category_name, $category_code, $description, $icon, $color, $is_customer_refund, $_SESSION['user_id']]);
             $success_message = 'تم إضافة الفئة بنجاح';
         }
     } catch (PDOException $e) {
@@ -152,6 +167,16 @@ include '../../includes/header.php';
                         </div>
                         
                         <div>
+                            <label class="flex items-start gap-2 text-sm font-medium text-gray-700">
+                                <input type="checkbox" name="is_customer_refund" value="1" class="mt-1"
+                                       <?php echo !empty($edit_category['is_customer_refund']) ? 'checked' : ''; ?>>
+                                <span>فئة تسوية رصيد عميل (منتجات تالفة/استرداد)
+                                    <span class="block text-xs text-gray-500 font-normal">عند تفعيلها لا يُسجَّل مصروفاً عادياً؛ يجب اختيار طلب ذي رصيد مستحق وتُسوّى التسوية مدين 2200.</span>
+                                </span>
+                            </label>
+                        </div>
+
+                        <div>
                             <label class="block text-sm font-medium text-gray-700 mb-2">اللون</label>
                             <input type="color" name="color" 
                                    value="<?php echo $edit_category['color'] ?? '#6c757d'; ?>"
@@ -193,6 +218,9 @@ include '../../includes/header.php';
                                         <div>
                                             <h4 class="font-bold text-gray-800"><?php echo htmlspecialchars($cat['category_name']); ?></h4>
                                             <p class="text-xs text-gray-500"><?php echo htmlspecialchars($cat['category_code']); ?></p>
+                                            <?php if ((int)($cat['is_customer_refund'] ?? 0) === 1): ?>
+                                            <span class="inline-block mt-1 bg-amber-100 text-amber-800 text-xs font-bold px-2 py-0.5 rounded">تسوية رصيد عميل</span>
+                                            <?php endif; ?>
                                         </div>
                                     </div>
                                 </div>

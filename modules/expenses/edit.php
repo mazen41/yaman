@@ -8,6 +8,21 @@ if (!isset($_SESSION['user_id'])) {
 
 require_once '../../config/database.php';
 require_once '../../includes/check_permissions.php';
+require_once '../../includes/order_accounting.php';
+
+// Settlement-link columns before any read/write of them.
+yaman_ensure_expense_settlement_columns($db);
+// Replicate core flag seeding with this schema's category_name/category_code
+// columns (core ensure probes name/code).
+(function () use ($db) {
+    $cols = yaman_oa_columns($db, 'expense_categories');
+    $conds = [];
+    if (in_array('category_code', $cols, true)) $conds[] = "category_code IN ('DAMAGED', 'REFUND')";
+    if (in_array('code', $cols, true)) $conds[] = "code IN ('DAMAGED', 'REFUND')";
+    if (in_array('category_name', $cols, true)) $conds[] = "category_name LIKE '%تالف%'";
+    if (in_array('name', $cols, true)) $conds[] = "name LIKE '%تالف%'";
+    if ($conds) $db->exec("UPDATE expense_categories SET is_customer_refund = 1 WHERE " . implode(' OR ', $conds));
+})();
 
 // Permission guard
 if (!hasPermission($_SESSION['user_id'], 'expenses', 'edit')) {
@@ -33,7 +48,12 @@ $categories = $db->query("SELECT * FROM expense_categories WHERE is_active = 1 O
 
 // Fetch existing expense
 try {
-    $stmt = $db->prepare("SELECT * FROM expenses WHERE id = ?");
+    $stmt = $db->prepare("SELECT e.*, c.name AS settlement_customer_name,
+            ro.order_number AS refund_order_number
+        FROM expenses e
+        LEFT JOIN customers c ON c.id = e.customer_id
+        LEFT JOIN customer_orders ro ON ro.id = e.refund_order_id
+        WHERE e.id = ?");
     $stmt->execute([$expense_id]);
     $expense = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -56,6 +76,11 @@ $form = [
     'description'    => $expense['description'] ?? '',
 ];
 
+$is_settlement_expense = !empty($expense) && (int)($expense['is_customer_refund'] ?? 0) === 1;
+if ($is_settlement_expense) {
+    $error_message = 'هذا المصروف تسوية رصيد عميل ولا يمكن تعديله؛ احذفه ثم أعد إنشاءه بالمبلغ الصحيح حتى تنعكس التسوية والقيد على الطلب.';
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && empty($error_message)) {
     $form['expense_date']   = !empty($_POST['expense_date']) ? $_POST['expense_date'] : date('Y-m-d');
     $form['category_id']    = $_POST['category_id'] ?? '';
@@ -66,7 +91,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && empty($error_message)) {
     $form['description']    = trim($_POST['description'] ?? '');
 
     // Basic validation
-    if (empty($form['category_id'])) {
+    $chosen_category = null;
+    foreach ($categories as $cat) {
+        if ((int)$cat['id'] === (int)$form['category_id']) { $chosen_category = $cat; break; }
+    }
+    if ($chosen_category && (int)($chosen_category['is_customer_refund'] ?? 0) === 1) {
+        $error_message = 'لا يمكن تحويل مصروف عادي إلى فئة تسوية رصيد عميل؛ أنشئ التسوية من صفحة إضافة مصروف مع اختيار الطلب.';
+    } elseif (empty($form['category_id'])) {
         $error_message = 'يرجى اختيار فئة المصروف';
     } elseif ($form['amount'] <= 0) {
         $error_message = 'يرجى إدخال مبلغ صحيح';
@@ -80,7 +111,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && empty($error_message)) {
                     currency       = ?,
                     payment_method = ?,
                     vendor_name    = ?,
-                    updated_at     = NOW()
+                    updated_at     = ?
                 WHERE id = ?");
 
             $update->execute([
@@ -97,7 +128,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && empty($error_message)) {
             $success_message = 'تم تحديث المصروف بنجاح';
 
             // Refresh original record
-            $stmt = $db->prepare("SELECT * FROM expenses WHERE id = ?");
+            $stmt = $db->prepare("SELECT e.*, c.name AS settlement_customer_name,
+                    ro.order_number AS refund_order_number
+                FROM expenses e
+                LEFT JOIN customers c ON c.id = e.customer_id
+                LEFT JOIN customer_orders ro ON ro.id = e.refund_order_id
+                WHERE e.id = ?");
             $stmt->execute([$expense_id]);
             $expense = $stmt->fetch(PDO::FETCH_ASSOC);
         } catch (PDOException $e) {
@@ -144,7 +180,21 @@ include '../../includes/header.php';
         <!-- Form Card -->
         <div class="bg-white rounded-2xl shadow-lg overflow-hidden">
             <div class="p-6 sm:p-8">
+                <?php if ($is_settlement_expense): ?>
+                <div class="mb-6 p-4 bg-amber-50 border border-amber-200 rounded-lg text-sm text-amber-900">
+                    <strong>تسوية رصيد عميل</strong> — العميل:
+                    <?php echo htmlspecialchars($expense['settlement_customer_name'] ?? 'غير معروف'); ?>
+                    <?php if (!empty($expense['refund_order_id'])): ?>
+                    — الطلب:
+                    <a class="font-bold underline" href="../orders/view.php?id=<?php echo (int)$expense['refund_order_id']; ?>">
+                        <?php echo htmlspecialchars($expense['refund_order_number'] ?? $expense['refund_order_id']); ?>
+                    </a>
+                    <?php endif; ?>
+                    <div class="mt-1">هذه البيانات للعرض فقط. لتغيير مبلغ التسوية احذف هذا المصروف ثم أعد إنشاءه.</div>
+                </div>
+                <?php endif; ?>
                 <form method="POST" action="" class="space-y-6">
+                <fieldset <?php echo $is_settlement_expense ? 'disabled' : ''; ?> class="space-y-6 w-full">
                     <!-- Date & Category -->
                     <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
                         <div>
@@ -253,6 +303,7 @@ include '../../includes/header.php';
                             عرض المصروف
                         </a>
                     </div>
+                </fieldset>
                 </form>
             </div>
         </div>

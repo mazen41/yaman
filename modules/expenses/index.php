@@ -8,6 +8,10 @@ if (!isset($_SESSION['user_id'])) {
 }
 
 require_once '../../config/database.php';
+require_once '../../includes/order_accounting.php';
+
+// Settlement-link columns before the listing query joins on them.
+yaman_ensure_expense_settlement_columns($db);
 
 $page_title = 'إدارة المصروفات';
 
@@ -29,10 +33,14 @@ $expense_search = trim($_GET['expense_search'] ?? '');
 
 // Base SQL query to fetch expenses
 $sql = "SELECT e.*, ec.category_name, ec.color,
-        u.full_name as created_by_name
+        u.full_name as created_by_name,
+        c.name AS settlement_customer_name,
+        ro.order_number AS refund_order_number
         FROM expenses e
         LEFT JOIN expense_categories ec ON e.category_id = ec.id
         LEFT JOIN users u ON e.created_by = u.id
+        LEFT JOIN customers c ON c.id = e.customer_id
+        LEFT JOIN customer_orders ro ON ro.id = e.refund_order_id
         WHERE e.expense_date BETWEEN ? AND ?";
 $params = [$date_from, $date_to];
 
@@ -281,8 +289,17 @@ include '../../includes/header.php';
                                             <?php echo htmlspecialchars($expense['category_name'] ?? 'غير محدد'); ?>
                                         </span>
                                     </td>
-                                    <td class="px-6 py-4 max-w-sm truncate text-gray-800" title="<?php echo htmlspecialchars($expense['description']); ?>">
-                                        <?php echo htmlspecialchars($expense['description']); ?>
+                                    <td class="px-6 py-4 max-w-sm text-gray-800" title="<?php echo htmlspecialchars($expense['description']); ?>">
+                                        <span class="block truncate"><?php echo htmlspecialchars($expense['description']); ?></span>
+                                        <?php if ((int)($expense['is_customer_refund'] ?? 0) === 1): ?>
+                                        <span class="inline-block mt-1 bg-amber-100 text-amber-800 text-xs font-bold px-2 py-0.5 rounded">تسوية رصيد عميل</span>
+                                        <span class="block text-xs text-gray-500 mt-0.5">
+                                            <?php echo htmlspecialchars($expense['settlement_customer_name'] ?? ''); ?>
+                                            <?php if (!empty($expense['refund_order_id'])): ?>
+                                            — طلب <a class="font-bold text-blue-600 hover:underline" href="../orders/view.php?id=<?php echo (int)$expense['refund_order_id']; ?>"><?php echo htmlspecialchars($expense['refund_order_number'] ?? $expense['refund_order_id']); ?></a>
+                                            <?php endif; ?>
+                                        </span>
+                                        <?php endif; ?>
                                     </td>
                                     <td class="px-6 py-4 whitespace-nowrap">
                                         <span class="text-lg font-bold text-indigo-600"><?php echo number_format($expense['amount'], 0); ?></span>

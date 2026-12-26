@@ -8,6 +8,10 @@ if (!isset($_SESSION['user_id'])) {
 
 require_once '../../config/database.php';
 require_once '../../includes/check_permissions.php';
+require_once '../../includes/order_accounting.php';
+
+// Settlement-link columns before the detail query joins on them.
+yaman_ensure_expense_settlement_columns($db);
 
 // Permission check for edit button
 $canEdit = hasPermission($_SESSION['user_id'], 'expenses', 'edit');
@@ -28,15 +32,19 @@ $expense_id = intval($_GET['id']);
 // 2. Fetch expense data from the database
 try {
     $stmt = $db->prepare("
-        SELECT 
+        SELECT
             e.*,
             ec.category_name,
             ei.item_name,
-            u.username as creator_name
+            u.username as creator_name,
+            c.name AS settlement_customer_name,
+            ro.order_number AS refund_order_number
         FROM expenses e
         LEFT JOIN expense_categories ec ON e.category_id = ec.id
         LEFT JOIN expense_items ei ON e.item_id = ei.id
         LEFT JOIN users u ON e.created_by = u.id
+        LEFT JOIN customers c ON c.id = e.customer_id
+        LEFT JOIN customer_orders ro ON ro.id = e.refund_order_id
         WHERE e.id = ?
     ");
     $stmt->execute([$expense_id]);
@@ -228,6 +236,24 @@ include '../../includes/header.php';
                     </div>
                 </div>
                 
+                <!-- Settlement Info Card -->
+                <?php if ((int)($expense['is_customer_refund'] ?? 0) === 1): ?>
+                <div class="fade-in-up delay-4 info-card interactive-card bg-amber-50 border border-amber-200 rounded-2xl shadow-lg p-6">
+                    <h3 class="text-xl font-bold text-amber-900 mb-4 border-b border-amber-200 pb-3">
+                        <i class="fas fa-hand-holding-usd text-amber-600 mr-2"></i>تسوية رصيد عميل
+                    </h3>
+                    <div class="space-y-3 text-sm">
+                        <div class="flex justify-between"><span class="text-gray-500">العميل:</span> <span class="font-medium text-gray-900"><?php echo htmlspecialchars($expense['settlement_customer_name'] ?? 'غير معروف'); ?></span></div>
+                        <?php if (!empty($expense['refund_order_id'])): ?>
+                        <div class="flex justify-between"><span class="text-gray-500">الطلب:</span>
+                            <a class="font-bold text-blue-600 hover:underline" href="../orders/view.php?id=<?php echo (int)$expense['refund_order_id']; ?>"><?php echo htmlspecialchars($expense['refund_order_number'] ?? $expense['refund_order_id']); ?></a>
+                        </div>
+                        <?php endif; ?>
+                        <p class="text-xs text-amber-800">تسوية رصيد مستحق للعميل (مدين 2200)، وليست مصروف منتجات تالفة جديداً — التالف مُعترف به على الطلب. لا يمكن تعديلها؛ احذفها وأعد إنشاءها عند الحاجة.</p>
+                    </div>
+                </div>
+                <?php endif; ?>
+
                 <!-- Vendor Info Card -->
                 <?php if (!empty($expense['vendor_name']) || !empty($expense['vendor_phone']) || !empty($expense['invoice_number'])): ?>
                 <div class="fade-in-up delay-4 info-card interactive-card bg-white rounded-2xl shadow-lg p-6">
