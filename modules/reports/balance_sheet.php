@@ -27,8 +27,10 @@ $total_assets = 0.0;
 
 $liab_rows = [];
 $journal_liabilities = 0.0;
+$journal_2200 = 0.0;
 $due_rows = [];
 $due_to_customers = 0.0;
+$unreconciled_excess = 0.0;
 $total_liabilities = 0.0;
 
 $eq_rows = [];
@@ -78,21 +80,24 @@ try {
         WHERE a.type = 'liability' AND a.is_active = 1
         GROUP BY a.id, a.code, a.name
         ORDER BY a.code")->fetchAll(PDO::FETCH_ASSOC);
-    // Account 2200 (مبالغ مستحقة للعملاء) is NOT added: the owed amount above already
-    // reflects payouts. It is kept as a memo value only, to avoid counting it twice.
-    $memo_2200 = 0.0;
+    // Account 2200 (مبالغ مستحقة للعملاء) IS a liability like any other (A5):
+    // the order-derived owed amount is no longer added in full on top of it.
+    // Only the part not yet reclassified into 2200 is added, as the separate
+    // "رصيد عملاء غير مرحّل بعد" line below, so there is no double count
+    // before or after the repair posts the reclass entries.
+    $journal_2200 = 0.0;
     foreach ($liab_rows as &$lr) {
         $lr['code'] = normalizeArabicDigits($lr['code']);
         if ($lr['code'] === '2200') {
-            $memo_2200 = (float)$lr['balance'];
-            $lr['memo'] = true;
-            continue;
+            $journal_2200 += (float)$lr['balance'];
         }
         $journal_liabilities += (float)$lr['balance'];
     }
     unset($lr);
 
-    // Due to customers: the shared owed rule (P8). Subtracts payouts already made.
+    // Due to customers: core owed rule (paid_net incl. negative settlement
+    // rows - final - allocations without a settlement row; see
+    // customer_refund_helpers.php). Used for the excess line + detail only.
     $due_rows = [];
     $cust_names = $db->query("SELECT id, name FROM customers")->fetchAll(PDO::FETCH_KEY_PAIR);
     foreach (crOwedOrders($db) as $o) {
@@ -105,7 +110,15 @@ try {
         $due_to_customers += (float)$d['due_to_customer'];
     }
 
-    $total_liabilities = $journal_liabilities + $due_to_customers;
+    // Unreconciled excess: owed per orders that the journal 2200 balance does
+    // not cover yet. Pre-repair (2200 = 0) this carries the full owed amount;
+    // post-repair it is 0 and 2200 carries it. Same total either way. A
+    // settlement drops owed and 2200 equally, so the total drops once.
+    // (Same formula as calcCustomerDueLiability() in financial_calc.php,
+    // computed here from the displayed rows so the page always adds up.)
+    $unreconciled_excess = max($due_to_customers - $journal_2200, 0.0);
+
+    $total_liabilities = $journal_liabilities + $unreconciled_excess;
 
     // ---- EQUITY ----
     // Every active equity account of the chart: credit - debit from journal lines
@@ -373,7 +386,6 @@ include '../../includes/header.php';
 
                     <p class="font-bold text-red-700 mb-2">الالتزامات</p>
                     <?php foreach ($liab_rows as $lr): ?>
-                    <?php if (!empty($lr['memo'])) continue; // 2200 is shown as a memo line below ?>
                     <div class="bs-item">
                         <span class="bs-item-label"><?php echo htmlspecialchars($lr['name']); ?> <small class="text-gray-400">(<?php echo htmlspecialchars($lr['code']); ?>)</small></span>
                         <span class="bs-item-value text-red-700"><?php echo number_format((float)$lr['balance'], 2); ?> ي.ر</span>
@@ -385,10 +397,18 @@ include '../../includes/header.php';
                     <div class="bs-item">
                         <span class="bs-item-label">
                             <i class="fas fa-user-tag text-red-500"></i>
-                            مبالغ مستحقة للعملاء
-                            <small class="bs-how">مجموع المبالغ المتبقية السالبة على الطلبات غير الملغاة (الشركة مدينة للعميل بها). اضغط على التفاصيل.</small>
+                            رصيد عملاء غير مرحّل بعد
+                            <small class="bs-how">المستحق للعملاء حسب الطلبات (<?php echo number_format($due_to_customers, 2); ?>) ناقص رصيد حساب 2200 بالقيود (<?php echo number_format($journal_2200, 2); ?>)، وبحد أدنى صفر. قبل ترحيل القيود يحمل هذا البند كامل المستحق، وبعده يصبح صفراً ويحمله حساب 2200 — دون حساب مزدوج.</small>
                         </span>
-                        <span class="bs-item-value text-red-700"><?php echo number_format($due_to_customers, 2); ?> ي.ر</span>
+                        <span class="bs-item-value text-red-700"><?php echo number_format($unreconciled_excess, 2); ?> ي.ر</span>
+                    </div>
+                    <div class="bs-item">
+                        <span class="bs-item-label">
+                            <i class="fas fa-info-circle text-gray-400"></i>
+                            مبالغ مستحقة للعملاء حسب الطلبات <small class="text-gray-400">للمطابقة - غير مجموعة</small>
+                            <small class="bs-how">المستحق محسوباً من الطلبات غير الملغاة (المدفوع الصافي شاملاً دفعات التسوية السالبة، ناقص النهائي والتخصيصات بدون دفعة تسوية). داخلة أصلاً في حساب 2200 أعلاه + بند غير المرحّل، فلا تُضاف مرة أخرى. اضغط على التفاصيل.</small>
+                        </span>
+                        <span class="bs-item-value text-gray-500"><?php echo number_format($due_to_customers, 2); ?> ي.ر</span>
                     </div>
                     <?php if (!empty($due_rows)): ?>
                     <details class="mb-3 text-sm">
@@ -418,15 +438,6 @@ include '../../includes/header.php';
                         <span class="bs-total-label text-red-800">إجمالي الالتزامات</span>
                         <span class="bs-total-value text-red-800"><?php echo number_format($total_liabilities, 2); ?> ي.ر</span>
                     </div>
-                    <div class="bs-item mb-4" style="background:#f9fafb;border-radius:8px;padding:.75rem;">
-                        <span class="bs-item-label">
-                            <i class="fas fa-info-circle text-gray-400"></i>
-                            مبالغ مستحقة للعملاء (2200) <small class="text-gray-400">للمعلومية - غير مجموعة</small>
-                            <small class="bs-how">هذا الحساب يسجّل المدفوعات للعملاء، ويُظهر الرصيد بعد ما دُفع. لا يُضاف للإجمالي لأن المبلغ المستحق محسوب أعلاه من الطلبات، لتجنّب الحساب مرتين.</small>
-                        </span>
-                        <span class="bs-item-value text-gray-500"><?php echo number_format($memo_2200, 2); ?> ي.ر</span>
-                    </div>
-
                     <p class="font-bold text-purple-700 mb-2">حقوق الملكية</p>
                     <?php foreach ($eq_rows as $er): ?>
                     <div class="bs-item">
@@ -441,7 +452,7 @@ include '../../includes/header.php';
                         <span class="bs-item-label">
                             <i class="fas fa-chart-line text-green-500"></i>
                             الأرباح المحتجزة (صافي الربح منذ بداية النظام)
-                            <small class="bs-how">الإيرادات المدفوعة − المصروفات المعتمدة − تكلفة السلال، من بداية النظام حتى اليوم.</small>
+                            <small class="bs-how">الإيرادات المدفوعة − مصروفات القيود والمصروفات المعتمدة غير المرحّلة (تسويات العملاء ليست مصروفاً) − تكلفة السلال، من بداية النظام حتى اليوم.</small>
                         </span>
                         <span class="bs-item-value text-green-700"><?php echo number_format($retained_earnings, 2); ?> ي.ر</span>
                     </div>
@@ -474,7 +485,7 @@ include '../../includes/header.php';
             <p><i class="fas fa-info-circle"></i> <strong>ملاحظات:</strong></p>
             <ul class="list-disc pr-5 mt-2 space-y-3">
                 <li><strong>الأصول:</strong> النقد من المدفوعات النقدية، وكل أرصدة الحسابات البنكية (سطر واحد، بالريال اليمني)، وبطاقات الشراء، وذمم العملاء المستحقة لنا.</li>
-                <li><strong>الالتزامات:</strong> أرصدة حسابات الالتزامات من الدليل (من القيود المحاسبية)، مضافاً إليها المبالغ المستحقة للعملاء: مجموع المتبقي السالب على الطلبات غير الملغاة، وتُعرض كمبلغ موجب.</li>
+                <li><strong>الالتزامات:</strong> أرصدة حسابات الالتزامات من الدليل (من القيود المحاسبية، شاملاً حساب 2200 مبالغ مستحقة للعملاء)، مضافاً إليها فقط رصيد العملاء غير المرحّل بعد: المستحق حسب الطلبات غير الملغاة ناقص رصيد 2200، وبحد أدنى صفر — حتى لا يُحسب المستحق مرتين قبل الترحيل أو بعده.</li>
                 <li><strong>حقوق الملكية:</strong> رأس المال من حسابات حقوق الملكية في الدليل، والأرباح المحتجزة = صافي الربح منذ بداية النظام.</li>
                 <li><strong>التحقق:</strong> إذا لم تتساوَ الأصول مع الالتزامات + حقوق الملكية يظهر الفرق بوضوح ولا يُخفى.</li>
                 <li><strong>كيف تتحقق من الأرقام:</strong> الأرقام تُحسب لحظة فتح الصفحة من جداول المدفوعات والحسابات البنكية وبطاقات الشراء والطلبات والقيود المحاسبية.</li>

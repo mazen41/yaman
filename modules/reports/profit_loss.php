@@ -34,20 +34,15 @@ try {
     $basket_rows = getBasketProfitRows($db, $date_from, $date_to);
     $coupon_rows = getCouponRows($db, $date_from, $date_to);
 
-    // Approved expenses by category (same status rule as the expenses page)
-    $cat_stmt = $db->prepare("
-        SELECT ec.category_name, COALESCE(SUM(e.amount), 0) AS category_total
-        FROM expenses e
-        LEFT JOIN expense_categories ec ON e.category_id = ec.id
-        WHERE e.expense_date BETWEEN ? AND ? AND e.status = 'approved'
-        GROUP BY e.category_id, ec.category_name
-        ORDER BY category_total DESC
-    ");
-    $cat_stmt->execute([$date_from, $date_to]);
-    $expenses_by_category = $cat_stmt->fetchAll(PDO::FETCH_ASSOC);
+    // Unposted approved expenses by category: the rows behind the
+    // "unposted" reconciliation line. Posted rows are already inside the
+    // journal-expenses line; settlement/damaged rows are excluded entirely.
+    $expenses_by_category = getUnpostedApprovedExpensesByCategory($db, $date_from, $date_to);
 } catch (PDOException $e) {
     $error_message = 'حدث خطأ: ' . $e->getMessage();
-    $pl = ['revenue' => 0, 'expenses' => 0, 'net_profit' => 0, 'margin' => 0,
+    $pl = ['revenue' => 0, 'expenses' => 0, 'journal_expenses' => 0,
+           'unposted_approved_expenses' => 0, 'approved_expense_rows' => 0,
+           'net_profit' => 0, 'margin' => 0,
            'orders_final_total' => 0, 'discounts' => 0, 'coupon_discounts' => 0,
            'shipping' => 0, 'baskets_profit' => 0, 'basket_cost' => 0, 'net_after_basket_cost' => 0];
     $basket_rows = [];
@@ -55,10 +50,15 @@ try {
     $expenses_by_category = [];
 }
 
-// Reconciliation: each figure is produced by the shared function, so the pages must agree.
+// Reconciliation (A5): P&L expenses = journal expense accounts + unposted
+// approved rows. The expenses-page "معتمد" total (approved rows) is shown for
+// comparison only and is NOT expected to equal the P&L total: posted rows are
+// already in the journal line, settlement/damaged rows count in neither line,
+// and journal-only expenses (e.g. damaged debited at order time) have no row.
 $recon_expenses_page = calcApprovedExpenses($db, $date_from, $date_to); // "معتمد" card on expenses page
 $recon_fin_revenue = calcOrdersRevenue($db, $date_from, $date_to);      // financial/index.php revenue
-$recon_ok = abs($pl['revenue'] - $recon_fin_revenue) < 0.01 && abs($pl['expenses'] - $recon_expenses_page) < 0.01;
+$recon_ok = abs($pl['revenue'] - $recon_fin_revenue) < 0.01
+    && abs($pl['expenses'] - ($pl['journal_expenses'] + $pl['unposted_approved_expenses'])) < 0.01;
 
 function fmt($n) { return number_format((float)$n, 2); }
 
@@ -108,17 +108,17 @@ include '../../includes/header.php';
             <div class="bg-white rounded-2xl shadow-md p-5 border-r-4 border-emerald-500">
                 <div class="text-sm font-semibold text-gray-600">إجمالي الإيرادات (المدفوع)</div>
                 <div class="text-2xl font-bold text-gray-900 mt-1"><?php echo fmt($pl['revenue']); ?> ر.ي</div>
-                <p class="text-xs text-gray-500 mt-2">مجموع المبالغ المدفوعة من كل الطلبات في الفترة، بأي حالة.</p>
+                <p class="text-xs text-gray-500 mt-2">مجموع المبالغ المدفوعة من كل الطلبات في الفترة، بأي حالة. أساس الإيراد لم يتغيّر: التالف لا يُنقص الإيراد مباشرة، بل يظهر كمصروف في القيود.</p>
             </div>
             <div class="bg-white rounded-2xl shadow-md p-5 border-r-4 border-red-500">
-                <div class="text-sm font-semibold text-gray-600">إجمالي المصروفات (المعتمدة)</div>
+                <div class="text-sm font-semibold text-gray-600">إجمالي المصروفات</div>
                 <div class="text-2xl font-bold text-gray-900 mt-1"><?php echo fmt($pl['expenses']); ?> ر.ي</div>
-                <p class="text-xs text-gray-500 mt-2">المصروفات بحالة "معتمد" فقط.</p>
+                <p class="text-xs text-gray-500 mt-2">قيود حسابات المصروفات (<?php echo fmt($pl['journal_expenses']); ?>) + مصروفات معتمدة غير مرحّلة بعد (<?php echo fmt($pl['unposted_approved_expenses']); ?>). تسويات العملاء لا تُحسب مصروفاً.</p>
             </div>
             <div class="bg-white rounded-2xl shadow-md p-5 border-r-4 border-blue-500">
                 <div class="text-sm font-semibold text-gray-600">صافي الربح / الخسارة</div>
                 <div class="text-2xl font-bold mt-1 <?php echo $pl['net_profit'] >= 0 ? 'text-emerald-600' : 'text-red-600'; ?>"><?php echo fmt($pl['net_profit']); ?> ر.ي</div>
-                <p class="text-xs text-gray-500 mt-2">= الإيرادات (المدفوع) − المصروفات المعتمدة</p>
+                <p class="text-xs text-gray-500 mt-2">= الإيرادات (المدفوع) − إجمالي المصروفات أعلاه</p>
                 <div class="mt-3 pt-3 border-t">
                     <div class="text-xs font-semibold text-gray-600">الربح بعد تكلفة شراء السلال</div>
                     <div class="text-lg font-bold mt-1 <?php echo $pl['net_after_basket_cost'] >= 0 ? 'text-emerald-600' : 'text-red-600'; ?>"><?php echo fmt($pl['net_after_basket_cost']); ?> ر.ي</div>
@@ -143,10 +143,11 @@ include '../../includes/header.php';
             </div>
         </div>
 
-        <!-- Expenses by category (approved only) -->
+        <!-- Unposted approved expenses by category (posted ones are in the journal line) -->
         <?php if (!empty($expenses_by_category)): ?>
         <div class="bg-white rounded-2xl shadow-md p-5">
-            <h3 class="font-bold text-gray-800 mb-3">المصروفات المعتمدة حسب الفئة</h3>
+            <h3 class="font-bold text-gray-800 mb-3">المصروفات المعتمدة غير المرحّلة حسب الفئة</h3>
+            <p class="text-xs text-gray-500 mb-3">المصروفات المرحّلة بقيود داخلة أصلاً في بند قيود حسابات المصروفات، وتسويات العملاء والمنتجات التالفة لا تظهر هنا.</p>
             <div class="divide-y divide-gray-200">
                 <?php foreach ($expenses_by_category as $category): ?>
                 <div class="flex justify-between py-2 text-sm">
@@ -254,7 +255,25 @@ include '../../includes/header.php';
                         <td class="py-1"><?php echo fmt($pl['revenue'] - $recon_fin_revenue); ?></td>
                     </tr>
                     <tr>
-                        <td class="py-1">المصروفات المعتمدة ← صفحة المصروفات</td>
+                        <td class="py-1">مصروفات القيود (حسابات المصروفات، مدين − دائن)</td>
+                        <td class="py-1"><?php echo fmt($pl['journal_expenses']); ?></td>
+                        <td class="py-1">دفتر الأستاذ</td>
+                        <td class="py-1">—</td>
+                    </tr>
+                    <tr>
+                        <td class="py-1">+ مصروفات معتمدة غير مرحّلة (بدون قيد، ليست تسويات)</td>
+                        <td class="py-1"><?php echo fmt($pl['unposted_approved_expenses']); ?></td>
+                        <td class="py-1">جدول المصروفات</td>
+                        <td class="py-1">—</td>
+                    </tr>
+                    <tr class="font-bold">
+                        <td class="py-1">= إجمالي مصروفات الأرباح والخسائر</td>
+                        <td class="py-1"><?php echo fmt($pl['expenses']); ?></td>
+                        <td class="py-1"><?php echo fmt($pl['journal_expenses'] + $pl['unposted_approved_expenses']); ?></td>
+                        <td class="py-1"><?php echo fmt($pl['expenses'] - ($pl['journal_expenses'] + $pl['unposted_approved_expenses'])); ?></td>
+                    </tr>
+                    <tr>
+                        <td class="py-1">للمقارنة: صفوف المصروفات المعتمدة ← صفحة المصروفات (لا يجب أن تساوي الإجمالي: المرحّلة منها داخل القيود، والتسويات مستبعدة، ومصروف التالف بالقيود فقط)</td>
                         <td class="py-1"><?php echo fmt($pl['expenses']); ?></td>
                         <td class="py-1"><?php echo fmt($recon_expenses_page); ?></td>
                         <td class="py-1"><?php echo fmt($pl['expenses'] - $recon_expenses_page); ?></td>
