@@ -26,10 +26,7 @@ try {
                c.whatsapp_number, 
                c.email, 
                c.city_name, 
-               c.address,
-               (SELECT GROUP_CONCAT(invoice_number SEPARATOR ', ') 
-                FROM customer_invoices 
-                WHERE order_id = o.id) as invoice_numbers
+               c.address
         FROM customer_orders o
         LEFT JOIN customers c ON o.customer_id = c.id
         WHERE o.id = ?
@@ -49,9 +46,67 @@ try {
     if (!isset($order['final_amount'])) $order['final_amount'] = $order['total_amount'] ?? 0;
     if (!isset($order['shipping_cost'])) $order['shipping_cost'] = 0;
     if (!isset($order['paid_amount'])) $order['paid_amount'] = 0;
-    
-    // Calculate remaining amount
-    $remaining_amount = $order['final_amount'] - $order['paid_amount'];
+    if (!isset($order['additional_discount'])) $order['additional_discount'] = 0;
+    if (!isset($order['automatic_discount_amount'])) $order['automatic_discount_amount'] = 0;
+    if (!isset($order['automatic_discount_percentage'])) $order['automatic_discount_percentage'] = 0;
+
+    // Invoice numbers (separate query: portable + defensive if table absent)
+    $order['invoice_numbers'] = '';
+    try {
+        $inv_stmt = $db->prepare("SELECT invoice_number FROM customer_invoices WHERE order_id = ? ORDER BY id");
+        if ($inv_stmt !== false && $inv_stmt->execute([$order_id])) {
+            $order['invoice_numbers'] = implode(', ', $inv_stmt->fetchAll(PDO::FETCH_COLUMN));
+        }
+    } catch (PDOException $e) {
+        $order['invoice_numbers'] = '';
+    }
+
+    // Damaged/expired/missing items (table may not exist on older installs)
+    $damaged_items = [];
+    $damaged_total = 0.0;
+    try {
+        $damaged_stmt = $db->prepare("SELECT * FROM order_damaged_items WHERE order_id = ? ORDER BY id");
+        if ($damaged_stmt !== false && $damaged_stmt->execute([$order_id])) {
+            $damaged_items = $damaged_stmt->fetchAll(PDO::FETCH_ASSOC);
+            foreach ($damaged_items as $d) $damaged_total += (float)($d['price'] ?? 0);
+        }
+    } catch (PDOException $e) {
+        $damaged_items = [];
+        $damaged_total = 0.0;
+    }
+    $damaged_reason_labels = ['damaged' => 'تالف', 'expired' => 'منتهي الصلاحية', 'defective' => 'مفقود'];
+
+    // Paid is derived (SUM customer_payments via this order's invoices, uncapped,
+    // negative settlement rows included) — same figure as orders/view.php,
+    // never the stored paid_amount cache. Fall back to the cache only if the
+    // payments/invoices tables cannot be queried at all.
+    $derived_paid = null;
+    try {
+        $paid_stmt = $db->prepare("
+            SELECT COALESCE(SUM(cp.amount), 0)
+            FROM customer_payments cp
+            INNER JOIN customer_invoices ci ON cp.invoice_id = ci.id
+            WHERE ci.order_id = ?
+        ");
+        if ($paid_stmt !== false && $paid_stmt->execute([$order_id])) {
+            $derived_paid = round((float)$paid_stmt->fetchColumn(), 2);
+        }
+    } catch (PDOException $e) {
+        $derived_paid = null;
+    }
+    if ($derived_paid === null) $derived_paid = round((float)$order['paid_amount'], 2);
+    $remaining_amount = round((float)$order['final_amount'] - $derived_paid, 2);
+
+    // Discount split exactly as view.php: automatic + coupon remainder.
+    // Breakdown is only shown when both parts are positive and foot to the
+    // stored discount_amount; otherwise the stored total stands alone.
+    $discount_amount = (float)$order['discount_amount'];
+    $automatic_discount = (float)$order['automatic_discount_amount'];
+    $coupon_discount = round($discount_amount - $automatic_discount, 2);
+    $show_discount_split = $automatic_discount > 0.005 && $coupon_discount > 0.005;
+
+    // Money with cents (no thousands separator, as before) so printed lines foot.
+    $fmt = function ($v) { return number_format((float)$v, 2, '.', ''); };
 
     // Fetch order items
     $items_stmt = $db->prepare("
@@ -97,6 +152,7 @@ try {
     // Fetch company settings (with error handling)
     try {
         $settings_stmt = $db->query("SELECT setting_key, setting_value FROM system_settings");
+        if ($settings_stmt === false) throw new PDOException('system_settings unavailable');
         $company_settings = $settings_stmt->fetchAll(PDO::FETCH_KEY_PAIR);
     } catch (PDOException $e) {
         // If settings table doesn't exist, use defaults
@@ -251,8 +307,8 @@ $page_title = 'طباعة الطلب #' . htmlspecialchars($order['order_number'
                             <td><?php echo $index + 1; ?></td>
                             <td><?php echo htmlspecialchars($item['product_name']); ?></td>
                             <td class="text-center"><?php echo $item['quantity']; ?></td>
-                            <td class="text-left"><?php echo number_format($item['unit_price'], 0, '', ''); ?> ريال</td>
-                            <td class="text-left"><?php echo number_format($item['total_price'], 0, '', ''); ?> ريال</td>
+                            <td class="text-left"><?php echo $fmt($item['unit_price']); ?> ريال</td>
+                            <td class="text-left"><?php echo $fmt($item['total_price']); ?> ريال</td>
                         </tr>
                     <?php endforeach; ?>
                 </tbody>
@@ -260,35 +316,66 @@ $page_title = 'طباعة الطلب #' . htmlspecialchars($order['order_number'
         </div>
 
         <div class="mt-6 flex justify-end">
-            <div class="w-full max-w-[250px] space-y-2 text-sm">
+            <div class="w-full max-w-[320px] space-y-2 text-sm">
                 <div class="flex justify-between">
                     <span class="font-semibold text-gray-600">المجموع الفرعي:</span>
-                    <span><?php echo number_format($order['subtotal_amount'], 0, '', ''); ?> ريال</span>
+                    <span><?php echo $fmt($order['subtotal_amount']); ?> ريال</span>
                 </div>
-                <?php if ($order['discount_amount'] > 0): ?>
+                <?php if ($discount_amount > 0.005): ?>
                 <div class="flex justify-between text-amber-600">
                     <span class="font-semibold">الخصم:</span>
-                    <span>-<?php echo number_format($order['discount_amount'], 0, '', ''); ?> ريال</span>
+                    <span>-<?php echo $fmt($discount_amount); ?> ريال</span>
+                </div>
+                <?php if ($show_discount_split): ?>
+                <div class="flex justify-between text-amber-600 text-xs pr-4">
+                    <span>خصم تلقائي (<?php echo floatval($order['automatic_discount_percentage']); ?>%)</span>
+                    <span>-<?php echo $fmt($automatic_discount); ?> ريال</span>
+                </div>
+                <div class="flex justify-between text-green-600 text-xs pr-4">
+                    <span>خصم كوبون</span>
+                    <span>-<?php echo $fmt($coupon_discount); ?> ريال</span>
                 </div>
                 <?php endif; ?>
-                <?php if ($order['shipping_cost'] > 0): ?>
+                <?php endif; ?>
+                <?php if (!empty($damaged_items)): ?>
+                <div class="flex justify-between text-red-600">
+                    <span class="font-semibold">خصم تالف/منتهي/مفقود:</span>
+                    <span>-<?php echo $fmt($damaged_total); ?> ريال</span>
+                </div>
+                <?php foreach ($damaged_items as $d): ?>
+                <div class="flex justify-between text-red-600 text-xs pr-4">
+                    <span><?php echo htmlspecialchars($d['product_name'] ?? ''); ?> (<?php echo htmlspecialchars($damaged_reason_labels[$d['reason'] ?? ''] ?? ($d['reason'] ?? 'تالف')); ?>)</span>
+                    <span>-<?php echo $fmt($d['price'] ?? 0); ?> ريال</span>
+                </div>
+                <?php endforeach; ?>
+                <?php endif; ?>
+                <?php if ((float)$order['additional_discount'] > 0.005): ?>
+                <div class="flex justify-between text-orange-600">
+                    <span class="font-semibold">خصم إضافي:</span>
+                    <span>-<?php echo $fmt($order['additional_discount']); ?> ريال</span>
+                </div>
+                <?php endif; ?>
                 <div class="flex justify-between">
                     <span class="font-semibold text-gray-600">تكلفة الشحن:</span>
-                    <span><?php echo number_format($order['shipping_cost'], 0, '', ''); ?> ريال</span>
+                    <span><?php echo $fmt($order['shipping_cost']); ?> ريال</span>
                 </div>
-                <?php endif; ?>
                 <div class="flex justify-between text-base font-bold text-gray-800 border-t-2 pt-2 mt-2">
-                    <span>الإجمالي:</span>
-                    <span><?php echo number_format($order['final_amount'], 0, '', ''); ?> ريال</span>
+                    <span>الإجمالي النهائي:</span>
+                    <span><?php echo $fmt($order['final_amount']); ?> ريال</span>
                 </div>
-                <?php if ($order['paid_amount'] > 0): ?>
                 <div class="flex justify-between text-blue-600 border-t pt-2">
                     <span class="font-semibold">المدفوع:</span>
-                    <span class="font-bold"><?php echo number_format($order['paid_amount'], 0, '', ''); ?> ريال</span>
+                    <span class="font-bold"><?php echo $fmt($derived_paid); ?> ريال</span>
                 </div>
-                <div class="flex justify-between text-base font-bold <?php echo $remaining_amount > 0 ? 'text-orange-600' : 'text-amber-600'; ?> border-t-2 pt-2">
+                <?php if ($remaining_amount < -0.01): ?>
+                <div class="flex justify-between text-base font-bold text-purple-700 border-t-2 pt-2">
+                    <span>مبلغ مستحق للعميل (رصيد):</span>
+                    <span><?php echo $fmt(abs($remaining_amount)); ?> ريال</span>
+                </div>
+                <?php else: ?>
+                <div class="flex justify-between text-base font-bold <?php echo $remaining_amount > 0.01 ? 'text-orange-600' : 'text-gray-800'; ?> border-t-2 pt-2">
                     <span>المتبقي:</span>
-                    <span><?php echo number_format($remaining_amount, 0, '', ''); ?> ريال</span>
+                    <span><?php echo $fmt($remaining_amount); ?> ريال</span>
                 </div>
                 <?php endif; ?>
             </div>

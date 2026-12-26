@@ -42,26 +42,110 @@ try {
     $payment_stmt->execute([$invoice_id]);
     $payments = $payment_stmt->fetchAll(PDO::FETCH_ASSOC);
     
-    // Calculate total paid amount
-    $total_paid = 0;
+    // Paid on this invoice alone (fallback / payments list below).
+    $invoice_paid = 0;
     foreach ($payments as $payment) {
-        $total_paid += $payment['amount'];
+        $invoice_paid += (float)$payment['amount'];
     }
-    
-    // Total is the order final_amount when linked; remaining may be negative
-    // (credit owed to the customer) and the status is derived from it.
-    $display_total = isset($invoice['order_final_amount']) && $invoice['order_final_amount'] !== null
-        ? (float)$invoice['order_final_amount'] : (float)$invoice['total_amount'];
+
+    // When linked to an order, every figure below is the order's — identical
+    // to orders/view.php and orders/print.php. SELECT * + isset guards so a
+    // missing optional column (additional/automatic discount) cannot break print.
+    $order = null;
+    if (!empty($invoice['order_id'])) {
+        try {
+            $order_stmt = $db->prepare("SELECT * FROM customer_orders WHERE id = ?");
+            if ($order_stmt !== false && $order_stmt->execute([$invoice['order_id']])) {
+                $order = $order_stmt->fetch(PDO::FETCH_ASSOC) ?: null;
+            }
+        } catch (PDOException $e) {
+            $order = null;
+        }
+    }
+
+    // Damaged/expired/missing items (table may not exist on older installs)
+    $damaged_items = [];
+    $damaged_total = 0.0;
+    if ($order) {
+        try {
+            $damaged_stmt = $db->prepare("SELECT * FROM order_damaged_items WHERE order_id = ? ORDER BY id");
+            if ($damaged_stmt !== false && $damaged_stmt->execute([$invoice['order_id']])) {
+                $damaged_items = $damaged_stmt->fetchAll(PDO::FETCH_ASSOC);
+                foreach ($damaged_items as $d) $damaged_total += (float)($d['price'] ?? 0);
+            }
+        } catch (PDOException $e) {
+            $damaged_items = [];
+            $damaged_total = 0.0;
+        }
+    }
+    $damaged_reason_labels = ['damaged' => 'تالف', 'expired' => 'منتهي الصلاحية', 'defective' => 'مفقود'];
+
+    if ($order) {
+        $subtotal_amount = (float)($order['subtotal_amount'] ?? $invoice['amount'] ?? 0);
+        $discount_amount = (float)($order['discount_amount'] ?? 0);
+        $automatic_discount = (float)($order['automatic_discount_amount'] ?? 0);
+        $automatic_percentage = floatval($order['automatic_discount_percentage'] ?? 0);
+        $additional_discount = (float)($order['additional_discount'] ?? 0);
+        $shipping_cost = (float)($order['shipping_cost'] ?? 0);
+        $tax_amount = 0.0; // order final already embodies the breakdown; synced invoice tax is 0
+        $display_total = (float)($order['final_amount'] ?? $invoice['total_amount'] ?? 0);
+
+        // Paid derived uncapped: SUM customer_payments via all of the order's
+        // invoices (negative settlement rows included), never a stored cache.
+        $total_paid = null;
+        try {
+            $paid_stmt = $db->prepare("
+                SELECT COALESCE(SUM(cp.amount), 0)
+                FROM customer_payments cp
+                INNER JOIN customer_invoices ci ON cp.invoice_id = ci.id
+                WHERE ci.order_id = ?
+            ");
+            if ($paid_stmt !== false && $paid_stmt->execute([$invoice['order_id']])) {
+                $total_paid = round((float)$paid_stmt->fetchColumn(), 2);
+            }
+        } catch (PDOException $e) {
+            $total_paid = null;
+        }
+        if ($total_paid === null) $total_paid = round($invoice_paid, 2);
+    } else {
+        // Standalone invoice: stored invoice fields only.
+        $subtotal_amount = (float)($invoice['amount'] ?? 0);
+        $discount_amount = (float)($invoice['discount_amount'] ?? 0);
+        $automatic_discount = 0.0;
+        $automatic_percentage = 0;
+        $additional_discount = 0.0;
+        $shipping_cost = 0.0;
+        $tax_amount = (float)($invoice['tax_amount'] ?? 0);
+        $display_total = (float)($invoice['total_amount'] ?? 0);
+        $total_paid = round($invoice_paid, 2);
+    }
+
+    // Discount split exactly as orders/view.php: automatic + coupon remainder,
+    // shown only when both parts are positive and foot to discount_amount.
+    $coupon_discount = round($discount_amount - $automatic_discount, 2);
+    $show_discount_split = $automatic_discount > 0.005 && $coupon_discount > 0.005;
+
+    // Remaining may be negative (credit owed to the customer).
     $remaining_amount = round($display_total - $total_paid, 2);
+
+    // Money with cents (no thousands separator, as before) so printed lines foot.
+    $fmt = function ($v) { return number_format((float)$v, 2, '.', ''); };
     $payment_state = ($invoice['status'] ?? '') === 'cancelled' ? 'cancelled'
         : ($remaining_amount < -0.01 ? 'credit'
         : (abs($remaining_amount) <= 0.01 ? 'paid'
         : ($total_paid > 0.01 ? 'partially_paid' : 'pending')));
     
-    // Get company information
-    $company_stmt = $db->query("SELECT * FROM settings WHERE setting_key = 'company_info'");
-    $company_info = $company_stmt->fetch(PDO::FETCH_ASSOC);
-    $company_data = json_decode($company_info['setting_value'] ?? '{}', true);
+    // Get company information (settings table may not exist)
+    $company_data = [];
+    try {
+        $company_stmt = $db->query("SELECT * FROM settings WHERE setting_key = 'company_info'");
+        if ($company_stmt !== false) {
+            $company_info = $company_stmt->fetch(PDO::FETCH_ASSOC);
+            $company_data = json_decode($company_info['setting_value'] ?? '{}', true) ?: [];
+        }
+    } catch (PDOException $e) {
+        $company_data = [];
+    }
     
 } catch (PDOException $e) {
     die('حدث خطأ أثناء استرجاع بيانات الفاتورة: ' . $e->getMessage());
@@ -121,8 +205,8 @@ try {
                 <div class="text-left">
                     <div class="text-3xl font-bold text-gray-800 mb-2">فاتورة</div>
                     <div class="text-gray-600">رقم: <?php echo htmlspecialchars($invoice['invoice_number']); ?></div>
-                    <div class="text-gray-600">التاريخ: <?php echo date('d/m/Y', strtotime($invoice['created_at'])); ?></div>
-                    <div class="text-gray-600">تاريخ الاستحقاق: <?php echo date('d/m/Y', strtotime($invoice['due_date'])); ?></div>
+                    <div class="text-gray-600">التاريخ: <?php echo !empty($invoice['created_at']) ? date('d/m/Y', strtotime($invoice['created_at'])) : '-'; ?></div>
+                    <div class="text-gray-600">تاريخ الاستحقاق: <?php echo !empty($invoice['due_date']) ? date('d/m/Y', strtotime($invoice['due_date'])) : '-'; ?></div>
                 </div>
             </div>
             
@@ -177,37 +261,76 @@ try {
                                 خدمات متنوعة
                                 <?php endif; ?>
                             </td>
-                            <td class="py-3 px-4 border-b border-gray-200 text-sm"><?php echo number_format($invoice['amount'], 0, '', ''); ?> ريال</td>
+                            <td class="py-3 px-4 border-b border-gray-200 text-sm"><?php echo $fmt($subtotal_amount); ?> ريال</td>
                         </tr>
                     </tbody>
                     <tfoot>
                         <tr>
-                            <td colspan="2" class="py-3 px-4 text-left font-semibold text-sm text-gray-700 border-t border-gray-200">المبلغ الأساسي</td>
-                            <td class="py-3 px-4 text-right font-semibold text-sm text-gray-700 border-t border-gray-200"><?php echo number_format($invoice['amount'], 0, '', ''); ?> ريال</td>
+                            <td colspan="2" class="py-3 px-4 text-left font-semibold text-sm text-gray-700 border-t border-gray-200">المجموع الفرعي</td>
+                            <td class="py-3 px-4 text-right font-semibold text-sm text-gray-700 border-t border-gray-200"><?php echo $fmt($subtotal_amount); ?> ريال</td>
+                        </tr>
+                        <?php if ($discount_amount > 0.005): ?>
+                        <tr>
+                            <td colspan="2" class="py-3 px-4 text-left font-semibold text-sm text-amber-700">الخصم</td>
+                            <td class="py-3 px-4 text-right font-semibold text-sm text-amber-700">-<?php echo $fmt($discount_amount); ?> ريال</td>
+                        </tr>
+                        <?php if ($show_discount_split): ?>
+                        <tr>
+                            <td colspan="2" class="py-2 px-4 text-left text-xs text-amber-700">خصم تلقائي (<?php echo $automatic_percentage; ?>%)</td>
+                            <td class="py-2 px-4 text-right text-xs text-amber-700">-<?php echo $fmt($automatic_discount); ?> ريال</td>
                         </tr>
                         <tr>
-                            <td colspan="2" class="py-3 px-4 text-left font-semibold text-sm text-gray-700">ضريبة القيمة المضافة (15%)</td>
-                            <td class="py-3 px-4 text-right font-semibold text-sm text-gray-700"><?php echo number_format($invoice['tax_amount'], 0, '', ''); ?> ريال</td>
-                        </tr>
-                        <tr class="bg-gray-50">
-                            <td colspan="2" class="py-3 px-4 text-left font-bold text-gray-800">المبلغ الإجمالي</td>
-                            <td class="py-3 px-4 text-right font-bold text-gray-800"><?php echo number_format($display_total, 0, '', ''); ?> ريال</td>
-                        </tr>
-                        <?php if ($total_paid > 0): ?>
-                        <tr>
-                            <td colspan="2" class="py-3 px-4 text-left font-semibold text-sm text-amber-700">المبلغ المدفوع</td>
-                            <td class="py-3 px-4 text-right font-semibold text-sm text-amber-700"><?php echo number_format($total_paid, 0, '', ''); ?> ريال</td>
+                            <td colspan="2" class="py-2 px-4 text-left text-xs text-green-700">خصم كوبون</td>
+                            <td class="py-2 px-4 text-right text-xs text-green-700">-<?php echo $fmt($coupon_discount); ?> ريال</td>
                         </tr>
                         <?php endif; ?>
-                        <?php if ($remaining_amount > 0.01): ?>
+                        <?php endif; ?>
+                        <?php if (!empty($damaged_items)): ?>
                         <tr>
-                            <td colspan="2" class="py-3 px-4 text-left font-semibold text-sm text-red-700">المبلغ المتبقي</td>
-                            <td class="py-3 px-4 text-right font-semibold text-sm text-red-700"><?php echo number_format($remaining_amount, 0, '', ''); ?> ريال</td>
+                            <td colspan="2" class="py-3 px-4 text-left font-semibold text-sm text-red-700">خصم تالف/منتهي/مفقود</td>
+                            <td class="py-3 px-4 text-right font-semibold text-sm text-red-700">-<?php echo $fmt($damaged_total); ?> ريال</td>
                         </tr>
-                        <?php elseif ($remaining_amount < -0.01): ?>
+                        <?php foreach ($damaged_items as $d): ?>
+                        <tr>
+                            <td colspan="2" class="py-2 px-4 text-left text-xs text-red-700"><?php echo htmlspecialchars($d['product_name'] ?? ''); ?> (<?php echo htmlspecialchars($damaged_reason_labels[$d['reason'] ?? ''] ?? ($d['reason'] ?? 'تالف')); ?>)</td>
+                            <td class="py-2 px-4 text-right text-xs text-red-700">-<?php echo $fmt($d['price'] ?? 0); ?> ريال</td>
+                        </tr>
+                        <?php endforeach; ?>
+                        <?php endif; ?>
+                        <?php if ($additional_discount > 0.005): ?>
+                        <tr>
+                            <td colspan="2" class="py-3 px-4 text-left font-semibold text-sm text-orange-700">خصم إضافي</td>
+                            <td class="py-3 px-4 text-right font-semibold text-sm text-orange-700">-<?php echo $fmt($additional_discount); ?> ريال</td>
+                        </tr>
+                        <?php endif; ?>
+                        <?php if ($order): ?>
+                        <tr>
+                            <td colspan="2" class="py-3 px-4 text-left font-semibold text-sm text-gray-700">تكلفة الشحن</td>
+                            <td class="py-3 px-4 text-right font-semibold text-sm text-gray-700"><?php echo $fmt($shipping_cost); ?> ريال</td>
+                        </tr>
+                        <?php elseif ($tax_amount > 0.005): ?>
+                        <tr>
+                            <td colspan="2" class="py-3 px-4 text-left font-semibold text-sm text-gray-700">ضريبة القيمة المضافة</td>
+                            <td class="py-3 px-4 text-right font-semibold text-sm text-gray-700"><?php echo $fmt($tax_amount); ?> ريال</td>
+                        </tr>
+                        <?php endif; ?>
+                        <tr class="bg-gray-50">
+                            <td colspan="2" class="py-3 px-4 text-left font-bold text-gray-800">الإجمالي النهائي</td>
+                            <td class="py-3 px-4 text-right font-bold text-gray-800"><?php echo $fmt($display_total); ?> ريال</td>
+                        </tr>
+                        <tr>
+                            <td colspan="2" class="py-3 px-4 text-left font-semibold text-sm text-amber-700">المبلغ المدفوع</td>
+                            <td class="py-3 px-4 text-right font-semibold text-sm text-amber-700"><?php echo $fmt($total_paid); ?> ريال</td>
+                        </tr>
+                        <?php if ($remaining_amount < -0.01): ?>
                         <tr>
                             <td colspan="2" class="py-3 px-4 text-left font-semibold text-sm text-purple-700">مبلغ مستحق للعميل (رصيد)</td>
-                            <td class="py-3 px-4 text-right font-semibold text-sm text-purple-700"><?php echo number_format(abs($remaining_amount), 0, '', ''); ?> ريال</td>
+                            <td class="py-3 px-4 text-right font-semibold text-sm text-purple-700"><?php echo $fmt(abs($remaining_amount)); ?> ريال</td>
+                        </tr>
+                        <?php else: ?>
+                        <tr>
+                            <td colspan="2" class="py-3 px-4 text-left font-semibold text-sm text-red-700">المبلغ المتبقي</td>
+                            <td class="py-3 px-4 text-right font-semibold text-sm text-red-700"><?php echo $fmt($remaining_amount); ?> ريال</td>
                         </tr>
                         <?php endif; ?>
                     </tfoot>
@@ -271,7 +394,7 @@ try {
                                 }
                                 ?>
                             </td>
-                            <td class="py-3 px-4 border-b border-gray-200 text-sm"><?php echo number_format($payment['amount'], 0, '', ''); ?> ريال</td>
+                            <td class="py-3 px-4 border-b border-gray-200 text-sm"><?php echo $fmt($payment['amount']); ?> ريال</td>
                         </tr>
                         <?php endforeach; ?>
                     </tbody>
@@ -284,8 +407,7 @@ try {
                 <h3 class="text-lg font-semibold text-gray-800 mb-2">الشروط والأحكام</h3>
                 <p class="text-gray-600 text-sm">
                     1. يرجى دفع المبلغ المستحق قبل تاريخ الاستحقاق.<br>
-                    2. جميع الأسعار تشمل ضريبة القيمة المضافة بنسبة 15%.<br>
-                    3. هذه الفاتورة صالحة لمدة 30 يومًا من تاريخ الإصدار.
+                    2. هذه الفاتورة صالحة لمدة 30 يومًا من تاريخ الإصدار.
                 </p>
             </div>
             
